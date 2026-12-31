@@ -1,0 +1,53 @@
+namespace photoslop
+
+// Only read APP1 before scan data. Bad or absent metadata never blocks decoding.
+fn jpeg_orientation(bytes: [u8]) -> u16 {
+    let r = std.bytes.Reader.new(bytes)
+    if r.u16_be() != .Some(0xffd8) { return 1 }
+    while r.u8() == .Some(0xff) {
+        let marker = r.u8()
+        while marker == .Some(0xff) { marker = r.u8() }
+        if marker is .None | .Some(0xda) | .Some(0xd9) { break }
+        let .Some(n) = r.u16_be() else { break }
+        if n < 2 { break }
+        let .Some(segment) = r.take(n.to_u64() - 2) else { break }
+        if marker == .Some(0xe1) && segment.len() >= 6 && segment[..6] == [69u8, 120, 105, 102, 0, 0] {
+            return tiff_orientation(segment[6..])
+        }
+    }
+    1
+}
+
+fn tiff_short(data: [u8], le: bool, at: u64) -> u16 {
+    if le { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) }
+}
+
+fn tiff_long(data: [u8], le: bool, at: u64) -> u32 {
+    if le { std.bytes.load_u32_le(data, at) } else { std.bytes.load_u32_be(data, at) }
+}
+
+fn tiff_orientation(data: [u8]) -> u16 {
+    if data.len() < 8 { return 1 }
+    let le = std.bytes.load_u32_le(data, 0) == 0x002a4949
+    if !le && std.bytes.load_u32_be(data, 0) != 0x4d4d002a { return 1 }
+    let directory = tiff_long(data, le, 4).to_u64()
+    if directory < 8 || directory + 2 > data.len() { return 1 }
+    for i in 0..tiff_short(data, le, directory).to_u64() {
+        let at = directory + 2 + i * 12
+        if at + 12 > data.len() { break }
+        if tiff_short(data, le, at) == 0x0112 && tiff_short(data, le, at + 2) == 3 && tiff_long(data, le, at + 4) == 1 { return tiff_short(data, le, at + 8) }
+    }
+    1
+}
+
+test "JPEG orientation respects the APP1 and IFD boundaries" {
+    let jpg: Vec<u8> = [
+        255,216, 255,225,0,30, 69,120,105,102,0,0,
+        73,73,42,0,8,0,0,0, 1,0, 18,1,3,0,1,0,0,0,6,0,0,0,
+    ]
+    assert jpeg_orientation(jpg) == 6
+    assert jpeg_orientation(jpg[..33]) == 1
+    jpg[19] = 255
+    assert jpeg_orientation(jpg) == 1
+    assert tiff_orientation([77u8,77,0,42,0,0,0,8,0,1,1,18,0,3,0,0,0,1,0,8,0,0]) == 8
+}

@@ -1,0 +1,38 @@
+namespace photoslop
+
+shareable extern service Codec {
+    fn label(text: [u8], face: u32, size: f32, width: u32, mut mask: [u8]) -> u32 = "photoslop_label"
+    fn webp(data: [u8], mut rgba: [u8]) -> u64 = "photoslop_webp"
+    fn heic(data: [u8], mut rgba: [u8]) -> u64 = "photoslop_heic"
+    fn compress(rgba: [u8], w: u32, h: u32, quality: u32, mut dst: [u8]) -> u64 = "photoslop_compress"
+}
+
+fn decode_native(data: [u8], webp: bool) -> image.Image needs { Codec } fails { image.Error } {
+
+    let pixels: Vec<u8> = []
+    let size = if webp { Codec.webp(data, mut pixels.view_of_mut()) } else { Codec.heic(data, mut pixels.view_of_mut()) }
+    let w = (size >> 32).to_u32()
+    let h = (size & 0xffffffff).to_u32()
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS { fail image.Error.Unsupported }
+    pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    let actual = if webp { Codec.webp(data, mut pixels.view_of_mut()) } else { Codec.heic(data, mut pixels.view_of_mut()) }
+    if actual != size { fail image.Error.Malformed }
+    image.Image { w, h, pixels: move pixels }
+}
+
+fn encode_webp(frame: image.Image, quality: u32) -> Vec<u8> needs { Codec } fails { image.Error } {
+    let dst = Vec.filled<u8>(frame.pixels.len() + 4096, 0)
+    let n = Codec.compress(frame.pixels, frame.w, frame.h, quality, mut dst.view_of_mut())
+    if n == 0 || n > dst.len() { fail image.Error.Unsupported }
+    dst.slice(0, n)
+}
+
+test "WebP roundtrip retains alpha and pixel dimensions" {
+    provide { Codec } {
+        let photo = image.Image { w: 2, h: 1, pixels: [80, 80, 80, 255, 0, 0, 0, 0] }
+        let bytes = encode_webp(photo, 90)?
+        let decoded = decode_native(bytes, true)?
+        assert decoded.w == 2 && decoded.h == 1
+        assert decoded.pixels[3] == 255 && decoded.pixels[7] == 0
+    }
+}
