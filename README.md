@@ -214,3 +214,7 @@ MSVC-Linkumgebung, außerdem die Entwicklungsdateien von libwebp und libheif (in
 Mit der [Windows-Toolchain](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md)
 dann `blood pkg fetch`, `blood test` und `blood build --release -o photoslop.exe`
 ausführen und Fenster, Dateidialoge und Export prüfen.
+
+## Lizenz
+
+[MIT](LICENSE)
