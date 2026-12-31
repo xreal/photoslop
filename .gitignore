@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/photoslop
+/PhotoSlop.app/
+/.build/
+.DS_Store
+
+# Plans and working notes stay local.
+/docs/
+/plans/

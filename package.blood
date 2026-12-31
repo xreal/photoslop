@@ -1,0 +1,19 @@
+Package {
+    name: "photoslop"
+    version: "0.3.0"
+    toolchain: "0.0.23"
+    entry: "photoslop.main"
+    ffi: Ffi {
+        symbols: ["photoslop_*"]
+        common: Link { c_sources: ["formats.c"] }
+        macos: Link { c_sources: ["macos/Input.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "ImageIO", "CoreText", "CoreGraphics"], ld_flags: ["-L.build/codecs"], libs: ["webp", "sharpyuv"] }
+        windows: Link { c_sources: ["windows/input.c"], libs: ["shell32", "user32", "comctl32", "webp", "heif", "gdi32"] }
+        linux: Link { c_sources: ["linux/input.c"], libs: ["webp", "heif", "cairo"] }
+    }
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}
