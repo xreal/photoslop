@@ -232,7 +232,7 @@ fn photo_canvas(mut v: ui.View<Action>, state: Editor, photo: Photo) {
 fn status_message(mut v: ui.View<Action>, state: Editor, group: bool) {
     let news = if state.proof && !state.export_failed && state.status.is_empty() {
         if state.proof_ready { "Exportvorschau · ${state.output_w} × ${state.output_h} px" } else { "Exportvorschau wird berechnet …" }
-    } else if state.before { "Original ohne Bearbeitung" } else { state.status }
+    } else if state.before { "Original ohne Bearbeitung" } else { state.status.clone() }
     let drags_freely = state.before || state.tab is .Bild | .Ausgabe
     let hint = if state.editing_text { "Shift + Enter: neue Zeile · Enter: fertig · Esc: abbrechen" }
         else if state.viewport.zoom > 0.0 { if drags_freely { "Ziehen zum Verschieben" } else { "Leertaste + Ziehen zum Verschieben" } }

@@ -43,7 +43,7 @@ fn label_key(mut state: Editor, mut scene: ui.Scene<Action>, mut window: ui.Wind
     let caret = sel.caret
     match key {
         .Enter => {
-            if text.len() >= LABEL_MAX_BYTES && sel.empty() {
+            if text.len() >= LABEL_MAX_BYTES && sel.is_empty() {
                 state.status = "Beschriftung zu lang."
                 scene.invalidate()
                 return true
@@ -54,13 +54,13 @@ fn label_key(mut state: Editor, mut scene: ui.Scene<Action>, mut window: ui.Wind
             caret = 0
         }
         .Backspace => {
-            if !sel.empty() || sel.caret != 0 || row == 0 { return false }
+            if !sel.is_empty() || sel.caret != 0 || row == 0 { return false }
             state.pen.text = "${text[0..pos-1]}${text[pos..text.len()]}"
             row -= 1
             caret = lines[row].len()
         }
         .Delete => {
-            if !sel.empty() || sel.caret != lines[row].len() || row+1 >= lines.len() { return false }
+            if !sel.is_empty() || sel.caret != lines[row].len() || row+1 >= lines.len() { return false }
             state.pen.text = "${text[0..pos]}${text[pos+1..text.len()]}"
         }
         .Up => { if row == 0 { return false }; row -= 1 }
@@ -78,7 +78,7 @@ fn label_key(mut state: Editor, mut scene: ui.Scene<Action>, mut window: ui.Wind
     if row >= scene.slab.v.fields.len() { return true }
     let id = scene.slab.v.fields[row].id
     scene.input_with(mut state, .Focus { id }, draw, enqueue)
-    let selection = ui.FieldSelection { anchor: caret, caret }
+    let selection = ui.doc.Selection { anchor: caret, caret }
     let _ = scene.edit_field_with(mut state, id, ui.FieldChange { operation: .Select, selection }, draw, enqueue)
     true
 }
