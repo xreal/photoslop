@@ -1,0 +1,125 @@
+namespace photoslop
+
+fn Shape.title(shape: Shape) -> str {
+    match shape {
+        .Move => "Auswahl"
+        .Pencil => "Stift"
+        .Text => "Text"
+        .Arrow => "Pfeil"
+        .Highlight => "Textmarker"
+        .Line => "Linie"
+        .Box => "Rechteck"
+        .Oval => "Ellipse"
+    }
+}
+
+fn Shape.icon(shape: Shape) -> Glyph {
+    match shape {
+        .Move => .Pointer
+        .Pencil => .Pencil
+        .Text => .Type
+        .Arrow => .Arrow
+        .Highlight => .Highlighter
+        .Line => .Segment
+        .Box => .Rectangle
+        .Oval => .Ellipse
+    }
+}
+
+fn update_tooltip(mut state: Editor, mut scene: ui.Scene<Action>, now: u64) {
+    if !(state.tab is .Bild | .Markup | .Retusche) || state.mode != .Edit || state.popup != .None {
+        state.tip_owner = ui.Id.none()
+        state.tip_due = 0
+        return
+    }
+    let owner = if scene.focus_visible() { scene.focused() } else { scene.hovered() }
+    if owner != state.tip_owner {
+        state.tip_owner = owner
+        state.tip_due = if owner.is_none() { 0u64 } else { now + 250_000_000 }
+        scene.invalidate()
+    } else if state.tip_due != 0 && now >= state.tip_due {
+        state.tip_due = 0
+        scene.invalidate()
+    }
+}
+
+fn Brush.title(brush: Brush) -> str {
+    match brush {
+        .Heal => "Zauberradierer"
+        .Clone => "Kopierstempel"
+        .Blur => "Weichzeichnen"
+        .Mosaic => "Verpixeln"
+        .Blackout => "Schwärzen"
+    }
+}
+
+fn Brush.icon(brush: Brush) -> Glyph {
+    match brush {
+        .Heal => .Eraser
+        .Clone => .Stamp
+        .Blur => .Drop
+        .Mosaic => .Mosaic
+        .Blackout => .Blackout
+    }
+}
+
+@derive(Copy, Eq)
+enum Tool { Mark(Shape), Retouch(Brush) }
+
+fn mark_palette(mut v: ui.View<Action>, state: Editor, active: Shape) {
+    tool_palette(mut v, state, .Mark(active), 4, [
+        .Mark(.Move), .Mark(.Text), .Mark(.Arrow), .Mark(.Highlight),
+        .Mark(.Line), .Mark(.Box), .Mark(.Oval), .Mark(.Pencil),
+    ])
+}
+
+fn retouch_palette(mut v: ui.View<Action>, state: Editor) {
+    tool_palette(mut v, state, .Retouch(state.brush), 5, [
+        .Retouch(.Heal), .Retouch(.Clone), .Retouch(.Blur), .Retouch(.Mosaic), .Retouch(.Blackout),
+    ])
+}
+
+priv fn tool_palette(mut v: ui.View<Action>, state: Editor, active: Tool, columns: u64, tools: [Tool]) {
+    let rows = tools.len() / columns
+    let width = (TOOL_W - 3.0) / columns.to_f32() - 3.0
+    v.stack("palette", ui.Box.fixed(TOOL_W, 3.0 + 39.0 * rows.to_f32())) { mut v =>
+        let hint = ""
+        let slot = 0u64
+        well(mut v, "tools") { mut v =>
+            for row in 0..rows {
+                v.row_ix(row, ui.Box { gap: 3.0 }) { mut v =>
+                    for i in row * columns..(row + 1) * columns {
+                        let tool = tools[i]
+                        let (label, icon, action) = match tool {
+                            .Mark(shape) => (if shape == .Move { "Auswählen und verschieben" } else { shape.title() }, shape.icon(), Action.Shape(shape))
+                            .Retouch(brush) => (brush.title(), brush.icon(), Action.Brush(brush))
+                        }
+                        let chosen = tool == active
+                        let owner = v.scope_id().child(label).child("action")
+                        if state.tip_due == 0 && state.tip_owner == owner {
+                            hint = label.clone()
+                            slot = i
+                        }
+                        let surface = if chosen { key_surface() } else { quiet_surface(8.0) }
+                        target(mut v, label, label, .Fixed { pt: width }, 36.0, surface, selected(chosen), true, action) { mut v, hot =>
+                            let ink = if chosen { LEMON } else if hot { INK } else { SOFT }
+                            v.row("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                glyph(mut v, "icon", icon, 19.0, ink)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !hint.is_empty() {
+            let center = 3.0 + (slot % columns).to_f32() * (width + 3.0) + width * 0.5
+            let bubble = v.measure_text(hint, ui.Font.sized(11.0, ui.FACE_MEDIUM)) + 18.0
+            let left = std.f32.clamp(center - bubble * 0.5, 0.0, std.f32.max(0.0, TOOL_W - bubble))
+            let top = if slot < columns { 46.0 } else { 12.0 }
+            v.col("hint", ui.Box { pad: ui.Insets { left, top } }) { mut v =>
+                v.decorative()
+                ui.kit.tooltip_with(mut v, "tip", true, hint, .Dark, ui.kit.TooltipConfig { max_width: TOOL_W })
+            }
+        }
+    }
+}

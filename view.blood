@@ -1,0 +1,402 @@
+namespace photoslop
+
+const TOPBAR_H: f32 = 52.0
+/// Everything in the topbar beside the file name: four tool groups, their gaps and the right edge.
+const TOPBAR_TOOLS_W: f32 = 96.0 + 68.0 + 108.0 + 92.0 + 12.0 * 4.0 + 20.0
+const EXPORT_BAR_H: f32 = 76.0
+const STATUS_H: f32 = 48.0
+const SERIES_H: f32 = 56.0
+const PANEL_W: f32 = 304.0
+const CANVAS_MARGIN: f32 = 32.0
+const DROP_W: f32 = 518.0
+const DROP_H: f32 = 338.0
+
+fn draw(state: Editor, mut v: ui.View<Action>) {
+    if state.popup == .None {
+        workspace(mut v, state)
+    } else {
+        v.stack("menu", ui.Box.fill()) { mut v =>
+            v.col("behind", ui.Box.fill()) { mut v =>
+                v.decorative()
+                workspace(mut v, state)
+            }
+            popup(mut v, state)
+        }
+    }
+}
+
+fn workspace(mut v: ui.View<Action>, state: Editor) {
+    let base = v.style(ui.Style { bg: .Some(CHROME) })
+    if !state.editing_text && state.popup == .None && !std.os.linux() {
+        command(mut v, 'v', .Paste)
+        command(mut v, 'o', .Open)
+    }
+    if state.mode == .Grid { gallery(mut v, state); return }
+    if !state.editing_text && state.photo.is_some() && state.popup == .None {
+        fullscreen_key(mut v)
+        if state.files.len() > 1 {
+            v.key(.Char { ch: 'g' }, ui.Mods {}, .Grid)
+            if state.mode == .Full { v.key(.Space, ui.Mods {}, .Toggle(state.index)) }
+            v.key(.Left, ui.Mods {}, .Previous)
+            v.key(.Right, ui.Mods {}, .Next)
+            v.key(.PageUp, ui.Mods {}, .Previous)
+            v.key(.PageDown, ui.Mods {}, .Next)
+        }
+    }
+    if state.mode == .Full && state.photo is .Some(photo) {
+        if state.popup == .None {
+            v.key(.Escape, ui.Mods {}, .Back)
+            v.key(.Enter, ui.Mods {}, .Pick(state.index))
+            zoom_keys(mut v)
+        }
+        photo_canvas(mut v, state, photo)
+        return
+    }
+    v.col("editor", ui.Box { h: .Fill, style: base }) { mut v =>
+        topbar(mut v, state)
+        divider(mut v, "topbar-line", .Fill, .Fixed { pt: 1.0 })
+        if state.photo is .Some(photo) {
+            if state.editing_text {
+                v.key(.Enter, ui.Mods {}, .FinishText)
+                v.key(.Escape, ui.Mods {}, .Deselect)
+                command(mut v, 's', .Export)
+            } else if state.popup == .None {
+                bind_shortcuts(mut v)
+                if state.tab == .Schnitt {
+                    v.key(.Enter, ui.Mods {}, .FinishCrop)
+                    v.key(.Escape, ui.Mods {}, .CancelCrop)
+                }
+                if state.tab == .Markup && !state.sketch.is_empty() {
+                    v.key(.Escape, ui.Mods {}, .Deselect)
+                } else if state.tab == .Markup && state.active.is_some() {
+                    v.key(.Escape, ui.Mods {}, .Deselect)
+                    v.key(.Delete, ui.Mods {}, .RemoveMark)
+                    v.key(.Backspace, ui.Mods {}, .RemoveMark)
+                }
+                if state.dropper { v.key(.Escape, ui.Mods {}, .Dropper) }
+            }
+            v.row("workspace", ui.Box.fill()) { mut v =>
+                photo_canvas(mut v, state, photo)
+                divider(mut v, "panel-line", .Fixed { pt: 1.0 }, .Fill)
+                tool_panel(mut v, state, photo)
+            }
+            divider(mut v, "export-line", .Fill, .Fixed { pt: 1.0 })
+            export_bar(mut v, state, photo)
+        } else {
+            welcome(mut v, state.status)
+        }
+    }
+}
+
+fn command(mut v: ui.View<Action>, key: u32, action: Action) {
+    v.key(.Char { ch: key }, ui.Mods { cmd: true }, action.clone())
+}
+
+fn fullscreen_key(mut v: ui.View<Action>) {
+    v.key(.Char { ch: 'f' }, ui.Mods {}, .Fullscreen)
+    v.key(.F { n: 11 }, ui.Mods {}, .Fullscreen)
+}
+
+fn zoom_keys(mut v: ui.View<Action>) {
+    command(mut v, '=', .Magnify(1.25, 0.0, 0.0))
+    command(mut v, '+', .Magnify(1.25, 0.0, 0.0))
+    command(mut v, '-', .Magnify(0.8, 0.0, 0.0))
+    v.key(.Char { ch: '0' }, ui.Mods {}, .Zoom(0.0))
+    v.key(.Char { ch: '1' }, ui.Mods {}, .Zoom(1.0))
+}
+
+fn bind_shortcuts(mut v: ui.View<Action>) {
+    zoom_keys(mut v)
+    if !std.os.linux() { command(mut v, 'c', .CopyImage) }
+    command(mut v, 's', .Export)
+    command(mut v, 'e', .Export)
+    command(mut v, 'z', .Undo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    command(mut v, '0', .Reset)
+    command(mut v, '1', .Tab(.Bild))
+    command(mut v, '2', .Tab(.Schnitt))
+    command(mut v, '3', .Tab(.Ausgabe))
+    command(mut v, '4', .Tab(.Retusche))
+    command(mut v, '5', .Tab(.Markup))
+    v.key(.Char { ch: 't' }, ui.Mods {}, .Tab(.Markup))
+    v.key(.Char { ch: 'c' }, ui.Mods {}, .Tab(.Schnitt))
+    v.key(.Char { ch: 'a' }, ui.Mods {}, .Auto)
+    v.key(.Char { ch: 'v' }, ui.Mods {}, .Compare)
+    v.key(.Char { ch: 'r' }, ui.Mods {}, .Rotate)
+    v.key(.Char { ch: 'm' }, ui.Mods {}, .Mirror)
+}
+
+fn divider(mut v: ui.View<Action>, key: str, w: ui.Sizing, h: ui.Sizing) {
+    let style = v.style(ui.Style { bg: .Some(LINE) })
+    v.rect(key, ui.Box { w, h, style })
+}
+
+// --- Topbar ---
+
+fn topbar(mut v: ui.View<Action>, state: Editor) {
+    let lights = if std.os.macos() { 88.0 } else { 20.0 }
+    let pad = ui.Insets { left: lights, top: 0.0, right: 20.0, bottom: 0.0 }
+    v.row("topbar", ui.Box { h: .Fixed { pt: TOPBAR_H }, align: .Center, gap: 12.0, pad }) { mut v =>
+        if state.photo is .Some(photo) {
+            if !std.os.linux() {
+                push_button(mut v, "open", "Öffnen", "folder", "", .Fixed { pt: 96.0 }, 32.0, .Tool, true, .Open)
+            }
+            let name = v.style(lettering(13.0, ui.FACE_SEMIBOLD, INK))
+            let room = v.width() - lights - TOPBAR_TOOLS_W - 46.0
+            let file = std.path.file_name(photo.path) ?? "Foto"
+            let title = shorten(file, v.measure_text(file, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)), room)
+            v.text_box("file", title, .Fill, .Hug, name)
+            view_button(mut v, "full", "Vollbild (F)", .Expand, .Fullscreen)
+            history(mut v, state)
+        } else {
+            v.text("brand", "PhotoSlop", v.style(lettering(13.0, ui.FACE_SEMIBOLD, INK)))
+        }
+    }
+}
+
+fn history(mut v: ui.View<Action>, state: Editor) {
+    v.row("history", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        icon_button(mut v, "undo", "Rückgängig", symbol("arrow.uturn.backward", "arrow.left"), !state.doc.undo.is_empty(), .Undo)
+        icon_button(mut v, "redo", "Wiederholen", symbol("arrow.uturn.forward", "arrow.right"), !state.doc.redo.is_empty(), .Redo)
+    }
+    push_button(mut v, "reset", "Zurücksetzen", "", "", .Fixed { pt: 108.0 }, 32.0, .Bare, true, .Reset)
+    let look: Look = if state.before { .Chosen } else { .Tool }
+    push_button(mut v, "compare", "Vorher", "", "V", .Fixed { pt: 92.0 }, 32.0, look, true, .Compare)
+}
+
+// --- Canvas ---
+
+fn photo_canvas(mut v: ui.View<Action>, state: Editor, photo: Photo) {
+    let group = state.files.len() > 1
+    let full = state.mode == .Full
+    let space = if full { ui.Size { w: v.width(), h: v.height() - STATUS_H } } else { canvas_space(v.width(), v.height(), group) }
+    let frame = visible_frame(state, photo)
+    let view = state.viewport
+    let zoom = if view.zoom == 0.0 { fit_zoom(frame, space, state.pixel_scale) } else { view.zoom }
+    let size = ui.Size { w: frame.w.to_f32() * zoom / state.pixel_scale, h: frame.h.to_f32() * zoom / state.pixel_scale }
+    let can_pan = view.zoom > 0.0 && (!state.dropper || state.hand) && (full || state.hand || state.before || state.tab is .Bild | .Ausgabe)
+    let x = pan_limit(view.x, size.w, space.w)
+    let y = pan_limit(view.y, size.h, space.h)
+    // Center a padded frame inside a clipped stage. Padding shifts the image
+    // and its hit target together, including the crop and brush overlays.
+    let pad = ui.Insets { left: std.f32.max(0.0, x * 2.0), top: std.f32.max(0.0, y * 2.0) }
+    let pit = v.style(ui.Style { bg: .Some(PIT), clip_children: true })
+    v.col("canvas", ui.Box { h: .Fill, align: .Center, style: pit }) { mut v =>
+        v.col("stage", ui.Box { h: .Fill, align: .Center, justify: .Center, style: pit }) { mut v =>
+            if state.editing_text {
+                v.on_drag(|ev: ui.DragEvent| -> Option<Action> {
+                    if ev.kind == .Start { .Some(.FinishText) } else { .None }
+                })
+            }
+            v.col("offset", ui.Box { w: .Fixed { pt: size.w + 2.0 * std.f32.abs(x) },
+                h: .Fixed { pt: size.h + 2.0 * std.f32.abs(y) }, pad }) { mut v =>
+                let white = photo.format != .Jpeg && state.doc.edits.output.format_for(photo.format) == .Jpeg && !state.before
+                let matte = v.style(ui.Style { bg: if white { .Some(ui.Color.srgb(255, 255, 255, 1.0)) } else { .None } })
+                v.stack("frame", ui.Box.fixed(size.w, size.h).with_style(matte)) { mut v =>
+                    if can_pan {
+                        v.on_drag(|ev: ui.DragEvent| -> Option<Action> { .Some(.MoveView(ev)) })
+                    } else if !full && !state.before && !state.editing_text {
+                        if state.tab == .Markup {
+                            v.on_drag(|ev: ui.DragEvent| -> Option<Action> { .Some(.Draw(ev)) })
+                        } else if state.tab == .Schnitt && state.doc.edits.crop is .Free | .Original {
+                            v.on_drag(|ev: ui.DragEvent| -> Option<Action> { .Some(.Selection(ev)) })
+                        } else if state.tab == .Schnitt {
+                            pan_crop(mut v, photo, state.doc.edits)
+                        }
+                    }
+                    v.image("photo", size, state.texture)
+                    if !full && state.tab == .Markup && !state.before {
+                        if state.editing_text { inline_label(mut v, state, size) }
+                        else if !state.sketch.is_empty() { pencil_overlay(mut v, state, size) }
+                        else if state.active.is_some() { mark_outline(mut v, state, size) }
+                    }
+                    if !full && state.tab == .Schnitt && !state.before { crop_overlay(mut v, size, state.doc.edits) }
+                    if !full && state.tab == .Retusche && !state.before && !can_pan { brush_overlay(mut v, size, state) }
+                }
+                if !full && !state.before && !can_pan {
+                    if state.tab == .Retusche { v.on_input(brush_input) }
+                    if state.dropper { v.on_input(dropper_input) }
+                }
+            }
+        }
+        v.on_input(zoom_input)
+        v.row("status", ui.Box { h: .Fixed { pt: STATUS_H }, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            zoom_controls(mut v, view.zoom, zoom)
+            if full { viewer_bar(mut v, state, photo) } else { status_message(mut v, state, group) }
+        }
+        if group && !full { series_bar(mut v, state) }
+    }
+}
+
+/// News is bright; standing hints stay quiet. Long news wraps instead of running under the panel.
+fn status_message(mut v: ui.View<Action>, state: Editor, group: bool) {
+    let news = if state.proof && !state.export_failed && state.status.is_empty() {
+        if state.proof_ready { "Exportvorschau · ${state.output_w} × ${state.output_h} px" } else { "Exportvorschau wird berechnet …" }
+    } else if state.before { "Original ohne Bearbeitung" } else { state.status }
+    let drags_freely = state.before || state.tab is .Bild | .Ausgabe
+    let hint = if state.editing_text { "Shift + Enter: neue Zeile · Enter: fertig · Esc: abbrechen" }
+        else if state.viewport.zoom > 0.0 { if drags_freely { "Ziehen zum Verschieben" } else { "Leertaste + Ziehen zum Verschieben" } }
+        else if state.tab == .Schnitt { "Enter zum Übernehmen · Esc zum Abbrechen" }
+        else if state.tab == .Markup && !state.moving_marks && state.pen.kind == .Pencil { "Freihand zeichnen · Mit Auswahl verschieben" }
+        else if state.tab == .Markup && !state.moving_marks && state.pen.kind == .Oval { "Shift beim Ziehen für einen Kreis" }
+        else if state.tab == .Markup && !state.moving_marks && state.pen.kind == .Box { "Shift beim Ziehen für ein Quadrat" }
+        else if state.tab == .Markup && state.active.is_some() && state.pen.kind == .Text { "Klick zum Bearbeiten · Ziehen zum Verschieben" }
+        else if state.tab == .Markup && state.active.is_some() { "Ziehen zum Verschieben · Esc zum Abwählen" }
+        else if state.tab == .Markup && state.moving_marks { "Element anklicken oder verschieben" }
+        else if state.tab == .Markup && state.pen.kind == .Text { "Ins Bild klicken und schreiben" }
+        else if state.tab == .Markup { "Zum Zeichnen im Bild ziehen" }
+        else if group && state.tab == .Ausgabe { "Serienexport nutzt diese Einstellungen." }
+        else { "" }
+    let ink = if news.is_empty() { MUTED } else { INK }
+    let font = ui.Font { line_height: 16.0, ..ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+    v.text_box("message", if news.is_empty() { hint } else { news }, .Fill, .Hug, v.style(ui.Style { color: .Some(ink), font }))
+}
+
+fn pan_crop(mut v: ui.View<Action>, photo: Photo, edits: Edits) {
+    let (w, h) = oriented(photo, edits.turns)
+    let crop = framing(photo.original_w, photo.original_h, edits)
+    let (cw, ch) = (crop.w.to_f32(), crop.h.to_f32())
+    if cw == w && ch == h { return }
+    // Dragging a full preview width moves the photo by one crop width, not one source width.
+    let x = if cw < w { 100.0 * cw / (w - cw) } else { 0.0 }
+    let y = if ch < h { 100.0 * ch / (h - ch) } else { 0.0 }
+    v.on_drag(|ev: ui.DragEvent| -> Option<Action> {
+        match ev.kind {
+            .Start => .Some(.StartPan)
+            .Move | .End => .Some(.Pan(x * ev.dx / ev.rect.w, y * ev.dy / ev.rect.h))
+            .Cancel => .None
+        }
+    })
+}
+
+// --- Export bar ---
+
+fn export_bar(mut v: ui.View<Action>, state: Editor, photo: Photo) {
+    let ready = !state.encoded.is_empty()
+    v.row("export", ui.Box { h: .Fixed { pt: EXPORT_BAR_H }, align: .Center, gap: 20.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        file_facts(mut v, "before", file_size(photo.bytes), "Original, ${photo.original_w} × ${photo.original_h}", MUTED)
+        v.text("arrow", "→", v.style(lettering(16.0, ui.FACE_REGULAR, MUTED)))
+        let size = if ready { file_size(state.encoded.len()) } else if state.export_failed { "Fehler" } else { "Berechne …" }
+        file_facts(mut v, "after", size, "Ergebnis, ${state.output_w} × ${state.output_h}", if ready { INK } else { MUTED })
+        if ready { savings(mut v, state, photo.bytes) }
+        v.spacer("gap", .Fill, .Hug)
+        export_button(mut v, state)
+    }
+}
+
+fn file_facts(mut v: ui.View<Action>, key: str, size: str, detail: str, ink: ui.Color) {
+    let number = v.style(lettering(17.0, ui.FACE_SEMIBOLD, ink))
+    let caption = v.style(lettering(12.0, ui.FACE_REGULAR, MUTED))
+    v.col(key, ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        v.text("size", size, number)
+        v.text("detail", detail, caption)
+    }
+}
+
+fn savings(mut v: ui.View<Action>, state: Editor, original: u64) {
+    let share = state.encoded.len().to_f32() / std.num.max(original, 1u64).to_f32()
+    let change = std.f32.round((share - 1.0) * 100.0)
+    let alarming = state.over_limit || change > 0.0
+    let ink = if alarming { AMBER } else { LEMON }
+    let text = v.style(lettering(12.0, ui.FACE_MEDIUM, ink))
+    let groove = v.style(ui.Style { corners: .Capsule, bg: .Some(LIFTED), clip_children: true })
+    let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(ink) })
+    let label = if state.over_limit { "Über ${file_size(state.doc.edits.output.limit_kb.to_u64() * 1000)}" } else { "${signed(change, 0)} %" }
+    v.col("savings", ui.Box { w: .Fixed { pt: 104.0 }, gap: 8.0 }) { mut v =>
+        v.text("change", label, text)
+        v.row("share", ui.Box { h: .Fixed { pt: 4.0 }, style: groove }) { mut v =>
+            v.decorative()
+            v.rect("fill", ui.Box { w: .Fixed { pt: std.f32.max(4.0, 104.0 * ui.clamp01(share)) }, h: .Fill, style: fill })
+        }
+    }
+}
+
+// --- Empty state ---
+
+fn welcome(mut v: ui.View<Action>, status: str) {
+    let pit = v.style(ui.Style { bg: .Some(PIT) })
+    let title = v.style(ui.Style { color: .Some(INK), font: ui.Font.aligned(28.0, ui.FACE_SEMIBOLD, .Center) })
+    let body = v.style(ui.Style { color: .Some(MUTED), font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center) })
+    let problem = v.style(ui.Style { color: .Some(AMBER), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center) })
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, style: pit }) { mut v =>
+        let zone = v.style(ui.Style { bg: .Some(WELL) })
+        v.stack("frame", ui.Box.fixed(DROP_W, DROP_H).with_style(zone)) { mut v =>
+            drop_edge(mut v)
+            crop_marks(mut v, "marks", DROP_W, DROP_H, 28.0, 2.0, LEMON)
+            v.col("invitation", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                glyph(mut v, "photo", .Photo, 44.0, LEMON)
+                v.text("title", if std.os.linux() { "Fotos öffnen" } else { "Fotos hierher ziehen" }, title)
+                v.col("promise", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("tools", "JPEG, PNG, WebP und HEIC · einzeln oder als Serie", body)
+                    v.text("safe", "Dein Original bleibt unverändert.", body)
+                }
+                v.spacer("breath", .Hug, .Fixed { pt: 4.0 })
+                if std.os.linux() {
+                    v.text("usage", "photoslop Foto.jpg Foto2.png …", v.style(lettering(13.0, ui.FACE_MONO, INK)))
+                } else {
+                    push_button(mut v, "open", "Fotos auswählen", "", shortcut("O"), .Fixed { pt: 208.0 }, 42.0, .Primary, true, .Open)
+                    push_button(mut v, "paste", "Bild einfügen", "", shortcut("V"), .Fixed { pt: 208.0 }, 32.0, .Bare, true, .Paste)
+                }
+            }
+        }
+        v.row("status", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.text("message", status, problem)
+        }
+    }
+}
+
+/// Dashes between the corner marks: the familiar sign for a place to drop files.
+fn drop_edge(mut v: ui.View<Action>) {
+    v.canvas("edge", ui.Size { w: DROP_W, h: DROP_H }) { mut c, _t =>
+        let pen = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(72, 72, 77, 1.0) }
+        let (first, dash, pitch) = (40.0f32, 6.0f32, 12.0f32)
+        for i in 0..((DROP_W - first * 2.0 + pitch - dash) / pitch).to_u64() {
+            let x = first + i.to_f32() * pitch
+            for y in [1.0f32, DROP_H - 1.0] { c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + dash, y), pen) }
+        }
+        for i in 0..((DROP_H - first * 2.0 + pitch - dash) / pitch).to_u64() {
+            let y = first + i.to_f32() * pitch
+            for x in [1.0f32, DROP_W - 1.0] { c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x, y + dash), pen) }
+        }
+    }
+}
+
+fn series_bar(mut v: ui.View<Action>, state: Editor) {
+    let n = selected_count(state.files)
+    let style = v.style(ui.Style { bg: .Some(CHROME) })
+    v.row("series", ui.Box { h: .Fixed { pt: SERIES_H }, style, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        if state.batch.mode != .Idle {
+            batch_progress(mut v, state.batch)
+        } else {
+            view_button(mut v, "grid", "Übersicht (G)", .Grid, .Grid)
+            divider(mut v, "divide", .Fixed { pt: 1.0 }, .Fixed { pt: 20.0 })
+            arrows(mut v, state)
+            mark_button(mut v, state)
+            v.spacer("gap", .Fill, .Hug)
+            pressable(mut v, "series-menu", "Serienbearbeitung", .Fixed { pt: 148.0 }, 32.0, .Tool, true, .Popup(.Series)) { mut v =>
+                glyph(mut v, "layers", .Layers, 17.0, LEMON)
+                v.text("label", if n > 0 { "$n gewählt" } else { "Serie" }, v.style(lettering(13.0, ui.FACE_MEDIUM, INK)))
+                glyph(mut v, "arrow", .Down, 13.0, MUTED)
+            }
+        }
+    }
+}
+
+fn brush_overlay(mut v: ui.View<Action>, size: ui.Size, state: Editor) {
+    let radius = std.f32.min(size.w, size.h) * state.brush_size / 200.0
+    v.canvas("brush", size) { mut c, _t =>
+        if stamp_marker(state) is .Some(p) {
+            let x = p.x * size.w
+            let y = p.y * size.h
+            for pen in [ui.canvas.StrokeStyle { width: 4.0, ink: PIT }, ui.canvas.StrokeStyle { width: 2.0, ink: LEMON }] {
+                c.line(ui.canvas.Pt.new(x - 9.0, y), ui.canvas.Pt.new(x + 9.0, y), pen)
+                c.line(ui.canvas.Pt.new(x, y - 9.0), ui.canvas.Pt.new(x, y + 9.0), pen)
+            }
+        }
+        if state.cursor is .Some(p) {
+            let at = ui.canvas.Pt.new(p.x * size.w, p.y * size.h)
+            c.arc(at, radius, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.5, ink: PIT })
+            c.arc(at, radius, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.0, ink: INK })
+        }
+    }
+}

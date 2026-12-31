@@ -1,0 +1,437 @@
+namespace photoslop
+
+const LEMON: ui.Color = ui.Color.srgb(233, 246, 93, 1.0)
+const LEMON_INK: ui.Color = ui.Color.srgb(25, 26, 21, 1.0)
+const AMBER: ui.Color = ui.Color.srgb(255, 180, 92, 1.0)
+const INK: ui.Color = ui.Color.srgb(237, 237, 234, 1.0)
+const MUTED: ui.Color = ui.Color.srgb(158, 158, 163, 1.0)
+const PIT: ui.Color = ui.Color.srgb(13, 13, 14, 1.0)
+const CHROME: ui.Color = ui.Color.srgb(24, 24, 26, 1.0)
+const RAISED: ui.Color = ui.Color.srgb(38, 38, 41, 1.0)
+const LIFTED: ui.Color = ui.Color.srgb(50, 50, 54, 1.0)
+const LINE: ui.Color = ui.Color.srgb(42, 42, 45, 1.0)
+
+const FAINT: ui.Color = ui.Color.srgb(124, 124, 130, 1.0)
+const SOFT: ui.Color = ui.Color.srgb(200, 200, 202, 1.0)
+const WELL: ui.Color = ui.Color.srgb(16, 16, 18, 1.0)
+
+/// What a press target looks like: the one primary action, a tool, a bare topbar icon, or a chosen option.
+@derive(Copy, Eq)
+enum Look { Primary, Tool, Bare, Chosen }
+
+fn look_ink(look: Look) -> ui.Color {
+    match look {
+        .Primary => LEMON_INK,
+        .Chosen => LEMON,
+        .Tool => INK,
+        .Bare => INK,
+    }
+}
+
+fn look_hint(look: Look) -> ui.Color {
+    match look {
+        .Primary => ui.Color.srgb(84, 88, 36, 1.0),
+        .Chosen => ui.Color.srgb(178, 187, 84, 1.0),
+        .Tool => MUTED,
+        .Bare => MUTED,
+    }
+}
+
+// Blood blends alpha in linear light, which turns dark tints muddy, so every surface is opaque.
+fn look_style(look: Look) -> ui.Style {
+    let (rest, hover, pressed) = match look {
+        .Primary => (LEMON, ui.Color.srgb(243, 253, 138, 1.0), ui.Color.srgb(208, 221, 74, 1.0)),
+        .Chosen => (ui.Color.srgb(50, 52, 32, 1.0), ui.Color.srgb(60, 63, 37, 1.0), ui.Color.srgb(42, 44, 28, 1.0)),
+        .Tool => (RAISED, LIFTED, ui.Color.srgb(32, 32, 35, 1.0)),
+        .Bare => (ui.Color.clear(), RAISED, LIFTED),
+    }
+    ui.Style {
+        bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(pressed),
+        radius: 8.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR),
+    }
+}
+
+fn lettering(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { color: .Some(color), font: ui.Font.sized(size, face) }
+}
+
+/// A press target that carries its accessible name itself, so its face can be drawn freely.
+/// The face learns whether the pointer rests on it.
+fn target(
+    mut v: ui.View<Action>, key: str, label: str, w: ui.Sizing, h: f32, surface: ui.Style, flags: u8, enabled: bool,
+    action: Action, face: |mut ui.View<Action>, bool| -> (),
+) {
+    let fade = v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.35 } })
+    let owner = v.scope_id().child(key).child("action")
+    // Blood draws the keyboard ring only around the shape that claims it.
+    let ground = v.style(ui.Style { pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR), focus_for: owner, ..surface })
+    v.stack(key, ui.Box { w, h: .Fixed { pt: h }, style: fade }) { mut v =>
+        let hot = enabled && v.is_hovered(owner)
+        if enabled {
+            v.button_box("action", label, .Fill, .Fill, ground, action.clone())
+            v.describe(flags, "")
+        } else {
+            v.col("action", ui.Box { h: .Fill, style: ground }) { mut v => v.describe(ui.DISABLED, label) }
+        }
+        v.stack("face", ui.Box.fill()) { mut v =>
+            v.decorative()
+            face(mut v, hot)
+        }
+    }
+}
+
+fn pressable(
+    mut v: ui.View<Action>, key: str, label: str, w: ui.Sizing, h: f32, look: Look, enabled: bool,
+    action: Action, face: |mut ui.View<Action>| -> (),
+) {
+    target(mut v, key, label, w, h, look_style(look), selected(look == .Chosen), enabled, action) { mut v, _hot =>
+        v.row("center", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v => face(mut v) }
+    }
+}
+
+fn selected(chosen: bool) -> u8 {
+    if chosen { ui.SELECTED } else { 0u8 }
+}
+
+/// Invisible until touched.
+fn quiet_surface(radius: f32) -> ui.Style {
+    ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(29, 29, 32, 1.0)), pressed_bg: .Some(RAISED), radius }
+}
+
+/// Answers the pointer through its face alone.
+fn bare_surface() -> ui.Style {
+    ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), radius: 5.0 }
+}
+
+/// A raised key with a fine lit edge.
+fn key_surface() -> ui.Style {
+    ui.Style {
+        bg: .Some(RAISED), hover_bg: .Some(LIFTED), pressed_bg: .Some(ui.Color.srgb(32, 32, 35, 1.0)),
+        border: .Some(ui.Color.srgb(56, 56, 60, 1.0)), border_w: 1.0, radius: 8.0,
+    }
+}
+
+/// The recess that holds a set of alternatives.
+fn well(mut v: ui.View<Action>, key: str, body: |mut ui.View<Action>| -> ()) {
+    let recess = v.style(ui.Style { bg: .Some(WELL), radius: 11.0, pad: ui.Insets.all(3.0) })
+    v.col(key, ui.Box { gap: 3.0, style: recess }) { mut v => body(mut v) }
+}
+
+/// One alternative inside a well. The chosen one rises out of it; the face gets the ink to draw with.
+fn choice(
+    mut v: ui.View<Action>, key: str, label: str, w: f32, h: f32, chosen: bool, enabled: bool,
+    action: Action, face: |mut ui.View<Action>, ui.Color| -> (),
+) {
+    let surface = if chosen { key_surface() } else { quiet_surface(8.0) }
+    target(mut v, key, label, .Fixed { pt: w }, h, surface, selected(chosen), enabled, action) { mut v, hot =>
+        face(mut v, if chosen || hot { INK } else { MUTED })
+    }
+}
+
+fn text_key(mut v: ui.View<Action>, label: str, size: f32, w: f32, chosen: bool, enabled: bool, action: Action) {
+    choice(mut v, label, label, w, 30.0, chosen, enabled, action) { mut v, ink =>
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("name", label, v.style(lettering(size, ui.FACE_MEDIUM, if chosen { LEMON } else { ink })))
+        }
+    }
+}
+
+fn switch_row(mut v: ui.View<Action>, key: str, label: str, shape: Glyph, on: bool, action: Action) {
+    target(mut v, key, label, .Fill, 32.0, bare_surface(), if on { ui.CHECKED } else { 0u8 }, true, action) { mut v, hot =>
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+            glyph(mut v, "icon", shape, 16.0, if on { LEMON } else { MUTED })
+            v.text_box("name", label, .Fill, .Hug, v.style(lettering(12.0, ui.FACE_REGULAR, if on || hot { INK } else { SOFT })))
+            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { LEMON } else if hot { ui.Color.srgb(66, 66, 71, 1.0) } else { LIFTED }) })
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(if on { LEMON_INK } else { SOFT }) })
+            v.row("track", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0), style: track }) { mut v =>
+                v.rect("knob", ui.Box.fixed(12.0, 12.0).with_style(knob))
+            }
+        }
+    }
+}
+
+fn push_button(
+    mut v: ui.View<Action>, key: str, label: str, symbol: str, hint: str, w: ui.Sizing, h: f32,
+    look: Look, enabled: bool, action: Action,
+) {
+    let ink = look_ink(look)
+    let text = v.style(lettering(13.0, if look == .Primary { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, ink))
+    let quiet = v.style(lettering(11.0, ui.FACE_REGULAR, look_hint(look)))
+    pressable(mut v, key, label, w, h, look, enabled, action) { mut v =>
+        if !symbol.is_empty() { icon(mut v, symbol, ink) }
+        v.text("label", label, text)
+        if !hint.is_empty() { v.text("hint", hint, quiet) }
+    }
+}
+
+fn icon_button(mut v: ui.View<Action>, key: str, label: str, symbol: str, enabled: bool, action: Action) {
+    pressable(mut v, key, label, .Fixed { pt: 32.0 }, 32.0, .Bare, enabled, action) { mut v =>
+        icon(mut v, symbol, INK)
+    }
+}
+
+fn icon(mut v: ui.View<Action>, symbol: str, ink: ui.Color) {
+    v.system_symbol("icon", symbol, 16.0, 13.0, 1u8, .Color { color: ink })
+}
+
+/// SF Symbols exist only on the Mac; other hosts draw the few names Blood maps to Unicode.
+fn symbol(mac: str, elsewhere: str) -> str {
+    if std.os.macos() { mac.clone() } else { elsewhere.clone() }
+}
+
+fn shortcut(key: str) -> str {
+    if std.os.macos() { "⌘$key" } else { "Strg $key" }
+}
+
+fn note(mut v: ui.View<Action>, key: str, text: str, color: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(color), font: ui.Font { line_height: 17.0, ..ui.Font.sized(12.0, ui.FACE_REGULAR) } })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+/// One adjustable value. `rest` is where it has no effect: marks light up from there and dragging catches on it.
+struct Dial {
+    label: str,
+    value: f32,
+    shown: str,
+    min: f32,
+    max: f32,
+    step: f32,
+    rest: f32,
+    /// Offers a click on the value to return to `rest`.
+    resets: bool = false,
+    tint: Option<Tint> = .None,
+    /// Spreads small values around a zero middle and packs the large ones, like a lens barrel.
+    fine: bool = false,
+}
+
+/// What a scale turns the photo into at either end.
+@derive(Copy)
+struct Tint { from: ui.Color, to: ui.Color }
+
+const SCALE_W: f32 = TOOL_W
+const COMPACT_DIALS_H: f32 = 700.0
+const NEEDLE_W: f32 = 3.0
+/// Forty steps of five points: on the exposure scale every mark is exactly a tenth of a stop.
+const MARKS: u64 = 41
+const SCALE_INSET: f32 = 2.0
+/// The marks of a fine scale: single degrees up to five, then every fifth.
+const DEGREES: [f32; 27] = [
+    -45.0, -40.0, -35.0, -30.0, -25.0, -20.0, -15.0, -10.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0,
+    1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0,
+]
+const LABELLED: [f32; 7] = [-45.0, -15.0, -5.0, 0.0, 5.0, 15.0, 45.0]
+
+fn Dial.spec(dial: Dial) -> ui.kit.SliderSpec {
+    ui.kit.SliderSpec { min: dial.min, max: dial.max, step: dial.step }
+}
+
+/// Where a value sits along the scale, from 0 to 1.
+fn Dial.place(dial: Dial, value: f32) -> f32 {
+    let even = ui.kit.slider_ratio(value, dial.spec())
+    if !dial.fine { return even }
+    let side = even * 2.0 - 1.0
+    let spread = std.f32.sqrt(std.f32.abs(side)) * 0.5
+    if side < 0.0 { 0.5 - spread } else { 0.5 + spread }
+}
+
+/// The value at a place along the scale; undoes `place`.
+fn Dial.at(dial: Dial, ratio: f32) -> f32 {
+    let caught = dial.place(dial.rest)
+    if dial.is_balanced() && std.f32.abs(ratio - caught) < 0.015 { return dial.rest }
+    let side = ratio * 2.0 - 1.0
+    let even = if dial.fine { 0.5 + side * std.f32.abs(side) * 0.5 } else { ratio }
+    ui.kit.slider_from_ratio(even, dial.spec())
+}
+
+/// Balanced dials move both ways from a neutral middle; the others only grow.
+fn Dial.is_balanced(dial: Dial) -> bool { dial.rest > dial.min }
+
+fn dial_row(mut v: ui.View<Action>, key: str, dial: Dial, send: |f32| -> Action) {
+    let compact = v.height() < COMPACT_DIALS_H
+    let caption_h = if compact { 15.0 } else { 17.0 }
+    v.col(key, ui.Box { w: .Fixed { pt: SCALE_W } }) { mut v =>
+        v.row("caption", ui.Box { h: .Fixed { pt: caption_h }, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("name", dial.label, v.style(lettering(12.0, ui.FACE_REGULAR, SOFT)))
+            dial_value(mut v, dial, caption_h, send)
+        }
+        scale(mut v, dial, if compact { 20.0 } else { 22.0 }, send)
+        if dial.fine { degree_labels(mut v, dial) }
+    }
+}
+
+fn dial_value(mut v: ui.View<Action>, dial: Dial, height: f32, send: |f32| -> Action) {
+    if !dial.resets || dial.value == dial.rest {
+        v.text("value", dial.shown, v.style(lettering(12.0, ui.FACE_MEDIUM, if dial.resets { FAINT } else { INK })))
+        return
+    }
+    target(mut v, "value", "${dial.label} zurücksetzen", .Fixed { pt: 80.0 }, height, bare_surface(), 0u8, true, send(dial.rest)) { mut v, hot =>
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .End, gap: 6.0 }) { mut v =>
+            if hot { glyph(mut v, "icon", .Restore, 12.0, LEMON) }
+            v.text("number", dial.shown, v.style(lettering(12.0, ui.FACE_MEDIUM, INK)))
+        }
+    }
+}
+
+/// An engraved scale with a needle, like the markings on a lens barrel.
+fn scale(mut v: ui.View<Action>, dial: Dial, height: f32, send: |f32| -> Action) {
+    let spec = dial.spec()
+    let needle_x = SCALE_INSET + (SCALE_W - SCALE_INSET * 2.0) * dial.place(dial.value)
+    v.stack("scale", ui.Box.fixed(SCALE_W, height)) { mut v =>
+        let owner = v.scope_id().child("action")
+        let hot = v.is_hovered(owner)
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR) })
+        v.button_box("action", dial.label, .Fill, .Fill, clear, send(ui.kit.slider_step_by(dial.value, 1, spec)))
+        v.describe(0u8, dial.shown)
+        v.on_drag(|ev: ui.DragEvent| -> Option<Action> {
+            if ev.kind is .Cancel { return .None }
+            let next = dial.at(ui.clamp01((ev.x - ev.rect.x - SCALE_INSET) / (ev.rect.w - SCALE_INSET * 2.0)))
+            if next == dial.value { .None } else { .Some(send(next)) }
+        })
+        bind_steps(mut v, dial, send)
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            scale_marks(mut v, dial, needle_x, hot, height)
+            v.row("pointer", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.spacer("from", .Fixed { pt: std.f32.clamp(needle_x - NEEDLE_W / 2.0, 0.0, SCALE_W - NEEDLE_W) }, .Hug)
+                let needle = v.style(ui.Style { radius: 1.5, bg: .Some(if hot { ui.Color.srgb(255, 255, 255, 1.0) } else { INK }), focus_for: owner })
+                v.rect("needle", ui.Box.fixed(NEEDLE_W, 18.0).with_style(needle))
+            }
+        }
+    }
+}
+
+fn scale_marks(mut v: ui.View<Action>, dial: Dial, needle_x: f32, hot: bool, scale_h: f32) {
+    let rest_x = SCALE_INSET + (SCALE_W - SCALE_INSET * 2.0) * dial.place(dial.rest)
+    let from = std.f32.min(rest_x, needle_x)
+    let to = std.f32.max(rest_x, needle_x)
+    v.canvas("marks", ui.Size { w: SCALE_W, h: scale_h }) { mut c, _t =>
+        for i in 0..(if dial.fine { DEGREES.len() } else { MARKS }) {
+            let progress = if dial.fine { dial.place(DEGREES[i]) } else { i.to_f32() / (MARKS - 1).to_f32() }
+            let x = SCALE_INSET + (SCALE_W - SCALE_INSET * 2.0) * progress
+            // The needle stands in a clear gap instead of merging with the marks around it.
+            if std.f32.abs(x - needle_x) < 3.5 { continue }
+            let major = if dial.fine { is_labelled(DEGREES[i]) } else { i % 10 == 0 }
+            let height = if !dial.is_balanced() { 3.0 + 9.0 * progress } else if major { 11.0 } else { 6.0 }
+            let lit = from != to && x >= from - 0.5 && x <= to + 0.5
+            let pen = ui.canvas.StrokeStyle { width: if lit { 1.5 } else { 1.0 }, ink: mark_ink(dial.tint, progress, lit, major && dial.is_balanced(), hot) }
+            c.line(ui.canvas.Pt.new(x, 17.0 - height), ui.canvas.Pt.new(x, 17.0), pen)
+        }
+    }
+}
+
+fn is_labelled(degree: f32) -> bool {
+    for label in LABELLED { if label == degree { return true } }
+    false
+}
+
+fn degree_labels(mut v: ui.View<Action>, dial: Dial) {
+    let cell = 24.0
+    v.stack("degrees", ui.Box.fixed(SCALE_W, 13.0)) { mut v =>
+        v.decorative()
+        for i in 0..LABELLED.len() {
+            let x = SCALE_INSET + (SCALE_W - SCALE_INSET * 2.0) * dial.place(LABELLED[i])
+            let align: ui.TextAlign = if i == 0 { .Left } else if i + 1 == LABELLED.len() { .Right } else { .Center }
+            let style = v.style(ui.Style { color: .Some(FAINT), font: ui.Font.aligned(10.0, ui.FACE_REGULAR, align) })
+            v.row_ix(i, ui.Box { align: .Center }) { mut v =>
+                v.spacer("from", .Fixed { pt: std.f32.clamp(x - cell / 2.0, 0.0, SCALE_W - cell) }, .Hug)
+                v.text_box("name", decimal(LABELLED[i], 0), .Fixed { pt: cell }, .Hug, style)
+            }
+        }
+    }
+}
+
+fn mark_ink(tint: Option<Tint>, progress: f32, lit: bool, major: bool, hot: bool) -> ui.Color {
+    if tint is .Some(ends) {
+        let hue = ends.from.mix_srgb(ends.to, progress)
+        return if lit { hue } else { CHROME.mix_srgb(hue, if hot { 0.75 } else { 0.55 }) }
+    }
+    if lit { return LEMON }
+    CHROME.mix_srgb(INK, (if major { 0.46 } else { 0.26 }) + (if hot { 0.14 } else { 0.0 }))
+}
+
+fn bind_steps(mut v: ui.View<Action>, dial: Dial, send: |f32| -> Action) {
+    let spec = dial.spec()
+    let steps: [(ui.KeyIn, i64); 6] = [(.Left, -1), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -10), (.PageUp, 10)]
+    for i in 0..steps.len() {
+        let (key, delta) = steps[i]
+        v.on_key(key, ui.Mods {}, send(ui.kit.slider_step_by(dial.value, delta, spec)))
+    }
+    v.on_key(.Home, ui.Mods {}, send(dial.min))
+    v.on_key(.End, ui.Mods {}, send(dial.max))
+}
+
+/// Four corner marks of a crop frame, the app's only ornament.
+fn crop_marks(mut v: ui.View<Action>, key: str, w: f32, h: f32, arm: f32, weight: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w, h }) { mut c, _t =>
+        let pen = ui.canvas.StrokeStyle { width: weight, ink }
+        let inset = weight / 2.0
+        let corners: [(f32, f32, f32); 4] = [
+            (inset, inset, 1.0), (w - inset, inset, -1.0), (inset, h - inset, 1.0), (w - inset, h - inset, -1.0),
+        ]
+        for i in 0..corners.len() {
+            let (x, y, toward_x) = corners[i]
+            let toward_y = if i < 2 { 1.0 } else { -1.0 }
+            let corner = ui.canvas.Pt.new(x, y)
+            c.line(corner, ui.canvas.Pt.new(x + arm * toward_x, y), pen)
+            c.line(corner, ui.canvas.Pt.new(x, y + arm * toward_y), pen)
+        }
+    }
+}
+
+/// Shortens a line in the middle, so the start and the file extension stay readable.
+/// Estimates from one measured width: measuring every candidate would cost a layout pass each.
+fn shorten(text: str, width: f32, room: f32) -> str {
+    if width <= room { return text.clone() }
+    let kept = (text.len().to_f32() * 0.9 * std.f32.max(room, 0.0) / width).to_u64()
+    let ending = std.num.min(kept / 3, 12u64)
+    let head = text.floor_char_boundary(kept - ending)
+    let tail = text.floor_char_boundary(text.len() - ending)
+    "${text[0..head]}…${text[tail..text.len()]}"
+}
+
+fn decimal(value: f32, places: u64) -> str {
+    std.text.fmt_f32_fixed(value, places).replace(".", ",")
+}
+
+fn signed(value: f32, places: u64) -> str {
+    let digits = decimal(std.f32.abs(value), places)
+    if value > 0.0 { "+$digits" } else if value < 0.0 { "−$digits" } else { move digits }
+}
+
+fn file_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes Bytes" }
+    if bytes < 999_500 { return "${(bytes + 500) / 1000} KB" }
+    "${decimal(bytes.to_f32() / 1_000_000.0, 1)} MB"
+}
+
+test "file sizes read naturally in German" {
+    assert file_size(842) == "842 Bytes"
+    assert file_size(612_345) == "612 KB"
+    assert file_size(999_900) == "1,0 MB"
+    assert file_size(4_830_000) == "4,8 MB"
+}
+
+test "long names keep their start and extension" {
+    assert shorten("Hafen.jpg", 60.0, 100.0) == "Hafen.jpg"
+    let short = shorten("Sommerurlaub an der Küste, letzte Fassung.jpeg", 300.0, 150.0)
+    assert short.starts_with("Sommer") && short.ends_with(".jpeg") && short.contains("…")
+}
+
+test "signed values name their direction" {
+    assert signed(0.0, 1) == "0,0"
+    assert signed(1.5, 1) == "+1,5"
+    assert signed(-12.0, 0) == "−12"
+}
+
+test "dragging catches on the neutral value" {
+    let dial = Dial { label: "", value: 0.0, shown: "", min: -100.0, max: 100.0, step: 1.0, rest: 0.0 }
+    assert dial.at(0.505) == 0.0
+    assert dial.at(0.75) == 50.0
+}
+
+test "a fine scale reaches small angles that an even one would swallow" {
+    let level = Dial { label: "", value: 0.0, shown: "", min: -45.0, max: 45.0, step: 0.1, rest: 0.0, fine: true }
+    for angle in [-45.0f32, -5.0, -0.5, 0.0, 0.5, 1.0, 12.0, 45.0] {
+        assert std.f32.abs(level.at(level.place(angle)) - angle) < 0.01
+    }
+}

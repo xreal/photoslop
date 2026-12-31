@@ -1,0 +1,30 @@
+namespace photoslop
+
+// Blood's retained live layout skips views that read the viewport. The photo
+// fit, grid and compact controls need a fresh draw at each intermediate size.
+struct LiveEditor {
+    window: ui.Window,
+    scene: ui.Scene<Action>,
+    state: Editor,
+}
+
+@c_fn("photoslop_resize")
+pub fn resize_editor(host: u64, event: ui.engine.HostEvent, slot: u64) -> u64 needs { ui.WindowHost } {
+    if event.kind != ui.engine.EV_RESIZE || slot == 0 { return 0 }
+    let live = std.hot.box_take<LiveEditor>(slot)
+    defer std.hot.box_put<LiveEditor>(slot, move live)
+    if host != live.window.host_handle() { return 0 }
+    let _ = live.window.route_event_with(event, mut live.scene, mut live.state, draw, enqueue)
+    let frame = live.scene.step_host_with(live.state, mut live.window, draw)
+    let _ = live.window.present(mut live.scene, frame, false)
+    1
+}
+
+fn route_inputs(mut window: ui.Window, mut scene: ui.Scene<Action>, mut state: Editor, events: [ui.engine.HostEvent]) -> bool
+    needs { ui.WindowHost } {
+    for event in events {
+        if state.editing_text && event.kind == ui.engine.EV_KEY && label_key(mut state, mut scene, mut window, event) { continue }
+        if !ui.engine.route_event_step_with(mut window, event, mut scene, mut state, draw, enqueue) { return false }
+    }
+    !scene.quit
+}

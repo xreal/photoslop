@@ -1,0 +1,502 @@
+namespace photoslop
+
+const WINDOW_W: f32 = 1200.0
+const WINDOW_H: f32 = 800.0
+
+fn editor(input: [str]) -> u8 needs { std.sys.Env, Codec, NativeInput, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let mode = ui.SurfaceMode.Standard { unified_toolbar: std.os.macos(), min_w_pt: 940.0, min_h_pt: 650.0 }
+    let window = ui.Window.open(WINDOW_W, WINDOW_H, "PhotoSlop", .Dark, mode)
+    if !window.is_open() { return 2 }
+    defer window.close()
+    install_label_fonts(mut window)
+    NativeInput.install()
+    let requests = std.sync.Channel.unbounded<Request>()
+    let results = std.sync.Channel.unbounded<Encoded>()
+    defer std.sync.Channel.release(move requests)
+    defer std.sync.Channel.release(move results)
+    scope {
+        let worker = fork { encoder(requests, results) }
+        let folder = settings_folder()
+        let path = std.path.join(folder, "session-v1")
+        let lock: Option<std.sys.Fs.Lock> = if folder.is_empty() { .None } else { std.sys.Fs.try_lock_path(path) ?? .None }
+        if move lock is .Some(owned) {
+            run_editor(input, mut window, requests, results, folder, path)
+            std.sys.Fs.Lock.release(move owned)
+        } else {
+            run_editor(input, mut window, requests, results, folder, "")
+        }
+        requests.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    0
+}
+
+fn run_editor(input: [str], mut window: ui.Window, requests: std.sync.Channel<Request>, results: std.sync.Channel<Encoded>, folder: str, path: str)
+    needs { Codec, NativeInput, ui.WindowHost, ui.desktop.Host, std.sys.Fs } {
+    let scene = ui.Scene.new<Action>(WINDOW_W, WINDOW_H)
+    let state = Editor { folder: folder.clone(), resume_path: path.clone() }
+    read_sizes(mut state)
+    let encoding = false
+    if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) {
+        state.popup = .Recover
+        for file in input { state.pending_paths.push(file.clone()) }
+    } else if !input.is_empty() { open_series(mut state, mut window, input) }
+    let empty = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events = std.buf.filled<ui.engine.HostEvent>(32, empty)
+    // Only the synchronous resize callback owns the editor during poll_live.
+    // Reuse one slot for the window lifetime; no photo or scene is cloned.
+    let host = window.host_handle()
+    let slot = std.hot.box_new<LiveEditor>(LiveEditor { window: move window, scene: move scene, state: move state })
+    loop {
+        let count = ui.poll_live(host, 16, mut events.view_of_mut(), NativeInput.resize_callback(), slot)
+        let live = std.hot.box_take<LiveEditor>(slot)
+        window = move live.window
+        scene = move live.scene
+        state = move live.state
+        defer std.hot.box_put<LiveEditor>(slot, LiveEditor { window: move window, scene: move scene, state: move state })
+
+        let inputs = events.view_of()[0..count]
+        let alive = route_inputs(mut window, mut scene, mut state, inputs)
+        let revision = state.revision
+        if !alive {
+            if state.popup == .Recover { break }
+            finish_text(mut state, mut window)
+            if state.batch.mode != .Idle { state.batch.stop = true }
+            else if dirty(state) { state.popup = .Quit; state.problem = ""; state.pending_paths.clear() }
+            else { let _ = forget_session(state); break }
+            scene.invalidate()
+        }
+        if state.popup == .None && state.batch.mode == .Idle && NativeInput.path_size() > 0 {
+            finish_text(mut state, mut window)
+            let paths = dropped_files()
+            if !paths.is_empty() { request_files(mut state, mut window, paths) }
+            scene.invalidate()
+        }
+        let scale = NativeInput.scale()
+        if scale != state.pixel_scale { state.pixel_scale = scale; scene.invalidate() }
+        let pinch = NativeInput.magnification()
+        if pinch != 0.0 { state.actions.push(.Magnify(1.0 + pinch, 0.0, 0.0)) }
+        if track_keys(mut state, inputs) { scene.invalidate() }
+        state.space = if state.mode == .Full {
+            ui.Size { w: scene.slab.v.vw, h: scene.slab.v.vh - STATUS_H }
+        } else { canvas_space(scene.slab.v.vw, scene.slab.v.vh, state.files.len() > 1) }
+        if !state.actions.is_empty() {
+            let actions = std.mem.take(mut state.actions)
+            for action in actions { handle(mut state, mut window, action) }
+            scene.invalidate()
+        }
+        if state.exiting { break }
+        if !encoding && state.batch.mode == .Idle && next_request(mut state, std.perf.now_ns()) is .Some(job) {
+            encoding = true
+            let _ = requests.send(move job)
+        }
+        if state.batch.mode != .Idle && !state.batch.busy { dispatch_batch(mut state, requests) }
+        if results.try_recv() is .Ok(result) {
+            if result.batch {
+                accept_batch(mut state, mut window, result)
+            } else {
+                encoding = false
+                if result.revision == state.revision { accept_result(mut state, mut window, move result) }
+            }
+            scene.invalidate()
+        }
+        let now = std.perf.now_ns()
+        update_tooltip(mut state, mut scene, now)
+        if revision != state.revision { state.checkpoint_at = now + 800_000_000 }
+        if state.checkpoint_at != 0 && now >= state.checkpoint_at && state.popup != .Recover {
+            state.checkpoint_at = 0
+            if !dirty(state) {
+                if !forget_session(state) { state.status = "Alte Sitzung konnte nicht gelöscht werden."; scene.invalidate() }
+            }
+            else if !state.resume_path.is_empty() && state.pasted.is_empty() && !save_session(mut state) {
+                state.status = "Sitzung konnte nicht gesichert werden."
+                scene.invalidate()
+            }
+        }
+        let frame = scene.step_host_with(state, mut window, draw)
+        let _ = window.present(mut scene, frame, false)
+        if state.editing_text { focus_label(mut scene, mut state) }
+    }
+    let live = std.hot.box_into_inner<LiveEditor>(slot)
+    window = move live.window
+}
+
+fn next_request(mut state: Editor, now: u64) -> Option<Request> {
+    let .Some(photo) = state.photo else { return .None }
+    if state.mode == .Grid { return request_thumbnail(state) }
+    let purpose = if state.copy_pending {
+        state.copy_pending = false
+        Purpose.Clipboard
+    } else if state.proof && !state.proof_ready && !state.encoded.is_empty() {
+        return .Some(Request { purpose: .Proof, revision: state.revision, edits: state.doc.edits,
+            original_format: photo.format, proof_bytes: state.encoded.clone() })
+    } else if !state.proof && !state.editing_text && state.detail_pending && (state.mode == .Full || state.viewport.zoom > 0.0) && !state.painting &&
+        (state.encode_at == 0 || state.encode_at <= now) {
+        state.detail_pending = false
+        Purpose.Detail
+    } else if state.mode != .Full && state.encode_at != 0 && now >= state.encode_at {
+        state.encode_at = 0
+        Purpose.Export
+    } else { return .None }
+    let edits = if purpose == .Detail { preview_edits(state) } else { state.doc.edits }
+    .Some(Request {
+        purpose, revision: state.revision, edits, original_format: photo.format, source: state.pending_source.take(),
+        marks: marks_for(state.doc, edits.markup),
+        strokes: if edits.paint == 0 { [] } else { state.doc.strokes.clone() },
+    })
+}
+
+fn accept_result(mut state: Editor, mut window: ui.Window, move result: Encoded)
+    needs { Codec, ui.WindowHost, ui.desktop.Host, std.sys.Fs } {
+    match result.purpose {
+        .Thumbnail(i) => accept_thumbnail(mut state, mut window, i, move result.detail)
+        .Export => accept_export(mut state, move result)
+        .Clipboard => {
+            if !result.error.is_empty() { state.status = move result.error; return }
+            ui.desktop.clipboard_write_png(result.data) catch {
+                err => { state.status = "Kopieren fehlgeschlagen (max. 64 MiB): $err"; return }
+            }
+            state.status = "Bild kopiert"
+        }
+        .Proof => {
+            if !state.proof { return }
+            if result.detail is .Some(frame) {
+                let texture = window.replace_image(state.texture, frame.pixels, frame.w.to_u64(), frame.h.to_u64())
+                if !texture.is_none() {
+                    state.texture = texture
+                    state.proof_frame = .Some(original_frame(frame.w,frame.h,0))
+                    state.proof_ready = true
+                    return
+                }
+            }
+            state.proof = false
+            state.proof_frame = .None
+            state.status = "Exportvorschau nicht verfügbar."
+            preview(mut state, mut window)
+        }
+        .Detail => {
+            if state.proof || state.editing_text { return }
+            if (state.mode != .Full && state.viewport.zoom == 0.0) || preview_edits(state) != result.preview { return }
+            let .Some(frame) = result.detail else { state.status = move result.error; return }
+            let texture = window.replace_image(state.texture, frame.pixels, frame.w.to_u64(), frame.h.to_u64())
+            if texture.is_none() { state.status = "Nur Vorschauauflösung verfügbar."; return }
+            state.texture = texture
+        }
+    }
+}
+
+fn accept_export(mut state: Editor, move result: Encoded) needs { ui.desktop.Host, std.sys.Fs } {
+    state.encoded = move result.data
+    state.export_failed = !result.error.is_empty()
+    let limit = state.doc.edits.output.limit_kb.to_u64() * 1000
+    state.over_limit = limit > 0 && state.encoded.len() > limit
+    if state.export_failed {
+        state.status = move result.error
+    } else if state.over_limit {
+        state.status = "Ziel zu klein – Kantenlänge reduzieren."
+    } else if state.save_pending {
+        let message = export_copy(mut state)
+        state.status = move message
+    }
+    state.save_pending = false
+}
+
+fn enqueue(mut state: Editor, move action: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    // A poll can contain several keystrokes. Each one needs the preceding draft.
+    if action is .Label(_) { let _ = change_mark(mut state, action) }
+    else { state.actions.push(action) }
+    move cmds
+}
+
+fn finish_text(mut state: Editor, mut window: ui.Window) needs { Codec, ui.WindowHost } {
+    if !state.editing_text { return }
+    let hidden = state.active.is_some()
+    if change_mark(mut state, .FinishText) || hidden { preview(mut state, mut window) }
+}
+
+fn handle(mut state: Editor, mut window: ui.Window, action: Action)
+    needs { Codec, ui.WindowHost, ui.desktop.Host, std.sys.Fs } {
+    if state.batch.mode != .Idle {
+        if action is .StopBatch { state.batch.stop = true }
+        return
+    }
+    if state.popup is .Recover | .Quit | .Replace | .Paste {
+        resolve_dialog(mut state, mut window, action)
+        return
+    }
+    if state.popup != .None && !(action is .Popup(_) | .BatchAuto | .BatchSave | .ApplyLook) { return }
+    state.popup = .None
+    if state.editing_text {
+        match action {
+            .MoveLabel(ev, frame, block) => { move_label(mut state, ev, frame, block); return }
+            .Draw(_) => return
+            .Face(_) | .Ink(_) | .Weight(_) | .Backplate | .RemoveMark | .Deselect | .FinishText => {}
+            _ => finish_text(mut state, mut window)
+        }
+    }
+    if state.mode == .Grid && action is .Magnify(_, _, _) { return }
+    // A drag release may still be queued after Esc or Enter closed the crop tool.
+    if state.tab != .Schnitt && action is .Selection(_) | .StartPan | .Pan(_, _) | .Crop(_) |
+        .CropAngle(_) | .CropW(_) | .CropH(_) | .CropX(_) | .CropY(_) | .Straighten(_) { return }
+    if (state.empty_width || state.empty_height) && (action is .Export | .CopyImage | .BatchSave) {
+        state.status = "Bitte die Bildgröße vervollständigen."
+        return
+    }
+    if !(action is .Hover(_) | .Paint(_)) { state.painting = false }
+    match action {
+        .StoreSize | .RemoveSize(_) => update_sizes(mut state, action)
+        .Popup(popup) => state.popup = popup
+        .Toggle(_) | .Range(_) | .SelectAll | .ClearSelection => select_files(mut state, action)
+        .Highlight(i) => {
+            if i >= state.files.len() { return }
+            if i / PAGE != state.highlight / PAGE { clear_thumbnails(mut state, mut window) }
+            state.highlight = i
+            state.status = ""
+        }
+        .Pick(i) => {
+            if select_photo(mut state, mut window, i) { show_mode(mut state, mut window, .Edit) }
+        }
+        .Back => leave_viewer(mut state, mut window)
+        .Grid => show_mode(mut state, mut window, .Grid)
+        .Fullscreen => {
+            if state.mode == .Grid && !select_photo(mut state, mut window, state.highlight) { return }
+            if state.mode == .Full { leave_viewer(mut state, mut window) }
+            else { show_mode(mut state, mut window, .Full) }
+        }
+        .Previous | .Next => navigate(mut state, mut window, action is .Next)
+        .BatchSave | .BatchAuto => {
+            if state.before { state.before = false; preview(mut state, mut window) }
+            start_batch(mut state, if action is .BatchSave { .Save } else { .Optimize })
+        }
+        .ApplyLook => {
+            for i in batch_targets(state.files) {
+                if i != state.index { set_look(mut state.files[i].doc, state.doc.edits) }
+            }
+            state.checkpoint_at = 1
+            state.status = "Look übertragen · Zuschnitt und Retusche bleiben individuell"
+        }
+        .FinishText => finish_text(mut state, mut window)
+        .Deselect => {
+            let hidden = state.editing_text && state.active.is_some()
+            deselect_mark(mut state)
+            if hidden { preview(mut state, mut window) }
+        }
+        .ToggleFill | .FillColor(_) | .FillOpacity(_) |
+        .Shape(_) | .Ink(_) | .Face(_) | .Weight(_) | .Backplate | .RemoveMark | .Draw(_) => {
+            if state.before { state.before = false; preview(mut state, mut window) }
+            if change_mark(mut state, action) { preview(mut state, mut window) }
+        }
+        .Proof => {
+            state.before = false
+            state.proof = !state.proof
+            state.proof_frame = .None
+            state.proof_ready = false
+            state.status = ""
+            state.viewport = if state.proof { Viewport { zoom: 1.0 } } else { Viewport {} }
+            preview(mut state, mut window)
+        }
+        .ToggleAdvanced => state.advanced = !state.advanced
+        .Dropper => {
+            state.dropper = !state.dropper
+            state.status = if state.dropper { "Auf eine neutrale graue Fläche klicken" } else { "" }
+            if state.before { state.before = false; preview(mut state, mut window) }
+        }
+        .Sample(p) => {
+            let .Some(photo) = state.photo else { return }
+            let e = state.doc.edits
+            let (w,h) = (photo.original_w, photo.original_h)
+            let at = source_point(p, framing(w,h,e), e,w,h)
+            let .Some(neutral) = neutral_sample(photo.proxy, at) else { state.status = "Bitte eine hellere, deckende Stelle wählen."; return }
+            state.dropper = false
+            state.status = ""
+            edit(mut state, neutral, std.perf.now_ns())
+            preview(mut state, mut window)
+        }
+        .Brush(brush) => {
+            state.brush = brush
+            state.stamp = .None
+            state.status = ""
+        }
+        .BrushSize(size) => state.brush_size = size
+        .PickSource => { state.stamp = .None; state.status = "Quelle im Bild anklicken" }
+        .StampAt(p) => {
+            state.brush = .Clone
+            state.cursor = .Some(p)
+            state.stamp = .Some(Stamp { source: p })
+            state.status = "Quelle gesetzt · jetzt über das Ziel malen"
+        }
+        .LeavePhoto | .FinishPaint => {
+            state.painting = false
+            if action is .LeavePhoto { state.cursor = .None }
+        }
+        .Paint(p) | .Hover(p) => {
+            state.cursor = .Some(p)
+            if action is .Hover(_) && !state.painting { return }
+            let revision = state.revision
+            paint(mut state, p, action is .Paint(_))
+            if revision != state.revision { preview(mut state, mut window) }
+        }
+        .Zoom(_) | .Magnify(_, _, _) | .MoveView(_) => change_view(mut state, action)
+        .Paste => if dirty(state) { state.popup = .Paste } else { paste_photo(mut state, mut window) }
+        .CopyImage => if state.photo.is_some() {
+            state.copy_pending = true
+            state.status = "Kopiere Bild …"
+        }
+        .Open => {
+            let options = ui.desktop.OpenFileOptions { allows_multiple: true, allowed_extensions: ["jpg", "jpeg", "png", "webp", "heic", "heif"] }
+            let paths = ui.desktop.open_files(options) catch {
+                err => { state.status = "Öffnen: $err"; return }
+            }
+            if paths is .Some(files) && !files.is_empty() {
+                request_files(mut state, mut window, files)
+            }
+        }
+        .Tab(tab) => switch_tab(mut state, mut window, tab)
+        .FinishCrop | .CancelCrop => {
+            if state.mode != .Edit || state.tab != .Schnitt { return }
+            state.viewport = Viewport {}
+            if action is .CancelCrop { cancel_crop(mut state) }
+            switch_tab(mut state, mut window, .Bild)
+        }
+        .Export => {
+            if state.photo.is_none() || state.over_limit || state.export_failed { return }
+            if state.encoded.is_empty() {
+                state.save_pending = true
+                state.status = "Export wird vorbereitet …"
+            } else {
+                let message = export_copy(mut state)
+                state.status = move message
+            }
+        }
+        .Compare => {
+            state.proof = false
+            state.before = !state.before
+            preview(mut state, mut window)
+        }
+        _ => {
+            if state.photo.is_none() { return }
+            let revision = state.revision
+            let was_before = state.before
+            let previous = state.doc.edits
+            edit(mut state, action, std.perf.now_ns())
+            if revision == state.revision { return }
+            if action is .Reset | .Undo | .Redo | .Rotate | .Mirror { deselect_mark(mut state) }
+            let current = state.doc.edits
+            if state.stamp.is_some() && state.photo is .Some(photo) {
+                let (w, h) = (photo.original_w, photo.original_h)
+                if action is .Reset || previous.crop_angle != current.crop_angle || previous.angle != current.angle || previous.turns != current.turns || previous.mirrored != current.mirrored ||
+                    framing(w, h, previous) != framing(w, h, current) { state.stamp = .None }
+            }
+            if action is .Selection(_) | .CropAngle(_) | .CropW(_) | .CropH(_) | .CropX(_) | .CropY(_) && state.doc.edits.crop == .Free && !was_before { return }
+            if was_before || current != (Edits { output: current.output, ..previous }) {
+                preview(mut state, mut window)
+            }
+        }
+    }
+}
+
+fn switch_tab(mut state: Editor, mut window: ui.Window, tab: Tab) needs { Codec, ui.WindowHost } {
+    let redraw = state.proof || state.before || state.tab == .Schnitt || (tab == .Schnitt && state.doc.edits.crop == .Free)
+    if state.empty_width || state.empty_height {
+        state.empty_width = false
+        state.empty_height = false
+        state.status = ""
+    }
+    if state.dropper { state.status = "" }
+    state.dropper = false
+    deselect_mark(mut state)
+    if state.proof { state.viewport = Viewport {} }
+    state.proof = false
+    if state.tab != tab {
+        state.tab = tab
+        state.last_action = .Tab(tab)
+        reset_crop_session(mut state)
+    }
+    state.before = false
+    state.stamp = .None
+    state.cursor = .None
+    if redraw { preview(mut state, mut window) }
+}
+
+fn open_photo(mut state: Editor, path: str) -> bool needs { Codec, std.sys.Fs } {
+    let (src, bytes, format) = load_photo(path) catch {
+        std.sys.IoError { .. } => { state.status = "Datei nicht lesbar."; return false }
+        image.Error.PixelLimit { .. } => { state.status = "Maximal 32 Megapixel."; return false }
+        image.Error.Malformed => { state.status = "Bild beschädigt."; return false }
+        image.Error.Unsupported => { state.status = "JPEG, PNG, WebP oder HEIC bis 128 MB."; return false }
+    }
+    install_photo(mut state, path, move src, bytes, format)
+}
+
+fn install_photo(mut state: Editor, path: str, move src: image.Image, bytes: u64, format: Format) -> bool {
+    let proxy = make_proxy(src) catch {
+        err => { state.status = "Vorschau: $err"; return false }
+    }
+    let photo = Photo {
+        path: path.clone(), bytes, format, original_w: src.w, original_h: src.h,
+        proxy: move proxy,
+    }
+    state.photo = .Some(move photo)
+    state.pending_source = .Some(move src)
+    true
+}
+
+fn preview(mut state: Editor, mut window: ui.Window) needs { Codec, ui.WindowHost } {
+    let .Some(photo) = state.photo else { return }
+    let e = preview_edits(state)
+    state.proof_frame = .None
+    state.proof_ready = false
+    state.detail_pending = state.mode == .Full || state.viewport.zoom > 0.0
+    let marks = marks_for(state.doc,e.markup)
+    // The field paints the draft. Hide only the original in this preview.
+    if state.editing_text && state.active is .Some(i) && i < marks.len() { marks[i].text = "" }
+    let frame = render_artwork(photo.proxy,e,state.doc.strokes,marks) catch {
+        err => { state.status = "Vorschau: $err"; return }
+    }
+    state.texture = window.replace_image(state.texture, frame.pixels, frame.w.to_u64(), frame.h.to_u64())
+    if state.texture.is_none() { state.status = "Vorschau nicht verfügbar." }
+}
+
+fn export_copy(mut state: Editor) -> str needs { ui.desktop.Host, std.sys.Fs } {
+    let .Some(photo) = state.photo else { return "" }
+    let stem = std.path.with_extension(photo.path, "") ?? photo.path.clone()
+    let ext = state.doc.edits.output.format_for(photo.format).extension()
+    let suggested = "${stem}-photoslop.$ext"
+    let path = if std.os.linux() {
+        suggested.clone()
+    } else {
+        let options = ui.desktop.SaveFileOptions {
+            default_name: .Some(std.path.file_name(suggested) ?? "photoslop.$ext"),
+            allowed_extensions: [ext.clone()],
+        }
+        let choice = ui.desktop.save_file(options) catch {
+            err => { return "Speichern: $err" }
+        }
+        let .Some(target) = choice else { return "" }
+        move target
+    }
+    save_copy(state.encoded, path) catch {
+        std.sys.IoError { kind: .Exists, .. } => { return "Datei existiert bereits." }
+        std.sys.IoError { .. } => { return "Schreiben fehlgeschlagen." }
+    }
+    state.last_action = .Export
+    state.doc.saved = state.doc.edits
+    state.checkpoint_at = 1
+    "Exportiert · ${file_size(state.encoded.len())}"
+}
+
+test "zoom fetches the source detail without resizing the clipboard or interrupting export" {
+    let src = image.Image { w: 12, h: 8, pixels: Vec.filled<u8>(384, 255) }
+    let s = Editor {}
+    assert install_photo(mut s, "test.png", move src, 100, .Png)
+    edit(mut s, .Width(6), 1)
+    change_view(mut s, .Zoom(1.0))
+    s.copy_pending = true
+    let .Some(copy) = next_request(mut s, 2) else { assert false; return }
+    assert copy.purpose == .Clipboard && copy.edits.output.width == 6 && copy.source.is_some()
+    let .Some(detail) = next_request(mut s, 500_000_000) else { assert false; return }
+    assert detail.purpose == .Detail && detail.edits.output.width == 0 && detail.source.is_none()
+    let .Some(export) = next_request(mut s, 500_000_000) else { assert false; return }
+    assert export.purpose == .Export && export.edits.output.width == 6
+    assert s.output_w == 6 && s.output_h == 4 && s.doc.undo.len() == 1
+}

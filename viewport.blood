@@ -1,0 +1,116 @@
+namespace photoslop
+
+// Zero follows the window. All other zoom values are physical pixels per source pixel.
+@derive(Copy)
+struct Viewport {
+    zoom: f32 = 0.0,
+    x: f32 = 0.0, y: f32 = 0.0,
+    start_x: f32 = 0.0, start_y: f32 = 0.0,
+}
+
+fn preview_edits(state: Editor) -> Edits {
+    if state.before { return Edits {} }
+    let e = state.doc.edits
+    e.output = Output {}
+    if state.mode == .Edit && state.tab == .Schnitt && e.crop == .Free { e.crop = .Original }
+    e
+}
+
+fn canvas_space(width: f32, height: f32, group: bool) -> ui.Size {
+    let strip = if group { SERIES_H } else { 0.0 }
+    ui.Size { w: width - PANEL_W - 1.0, h: height - strip - TOPBAR_H - EXPORT_BAR_H - STATUS_H - 2.0 }
+}
+
+fn fit_zoom(frame: Frame, space: ui.Size, scale: f32) -> f32 {
+    let horizontal = std.f32.max(space.w - CANVAS_MARGIN * 2.0, 1.0) * scale / frame.w.to_f32()
+    let vertical = std.f32.max(space.h - CANVAS_MARGIN, 1.0) * scale / frame.h.to_f32()
+    std.f32.min(1.0, std.f32.min(horizontal, vertical))
+}
+
+fn pan_limit(value: f32, image: f32, space: f32) -> f32 {
+    let limit = std.f32.max(0.0, (image - space) * 0.5)
+    std.f32.clamp(value, -limit, limit)
+}
+
+fn change_view(mut state: Editor, action: Action) {
+    let .Some(photo) = state.photo else { return }
+    let frame = visible_frame(state, photo)
+    let space = state.space
+    let fit = fit_zoom(frame, space, state.pixel_scale)
+    let view = state.viewport
+    let current = if view.zoom == 0.0 { fit } else { view.zoom }
+    match action {
+        .Zoom(zoom) => view = Viewport { zoom }
+        .Magnify(factor, x, y) => {
+            view.zoom = std.f32.clamp(current * factor, fit, 8.0)
+            if view.zoom <= fit { view = Viewport {} }
+            else {
+                view.x = x + (view.x - x) * view.zoom / current
+                view.y = y + (view.y - y) * view.zoom / current
+            }
+        }
+        .MoveView(ev) => {
+            if ev.kind is .Start {
+                view.start_x = view.x
+                view.start_y = view.y
+            }
+            view.x = view.start_x + ev.dx
+            view.y = view.start_y + ev.dy
+        }
+        _ => return
+    }
+    view.x = pan_limit(view.x, frame.w.to_f32() * view.zoom / state.pixel_scale, space.w)
+    view.y = pan_limit(view.y, frame.h.to_f32() * view.zoom / state.pixel_scale, space.h)
+    if state.viewport.zoom == 0.0 && view.zoom > 0.0 { state.detail_pending = true }
+    state.viewport = view
+    state.cursor = .None
+}
+
+fn zoom_input(move ev: ui.InputEvent) -> ui.Reply<Action> {
+    let .Wheel { dy, precise, .. } = ev.kind else { return .Pass }
+    let step = if precise { 0.006f32 } else { 0.025f32 }
+    let factor = std.f32.clamp(1.0 - dy * step, 0.6, 1.6)
+    .Send(.Magnify(factor, ev.x - ev.rect.w * 0.5, ev.y - ev.rect.h * 0.5))
+}
+
+/// `zoom` is the chosen view, `scale` what is on screen: a fitted photo still tells its size.
+fn zoom_controls(mut v: ui.View<Action>, zoom: f32, scale: f32) {
+    let recess = v.style(ui.Style { bg: .Some(CHROME), radius: 10.0 })
+    v.row("zoom", ui.Box { w: .Hug, align: .Center, gap: 3.0, pad: ui.Insets.all(3.0), style: recess }) { mut v =>
+        zoom_step(mut v, "out", "Verkleinern", .Minus, zoom > 0.0, 0.8)
+        let level = v.style(ui.Style { color: .Some(INK), font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center) })
+        v.text_box("level", "${decimal(scale * 100.0, 0)} %", .Fixed { pt: 44.0 }, .Hug, level)
+        zoom_step(mut v, "in", "Vergrößern", .Plus, scale < 8.0, 1.25)
+        divider(mut v, "edge", .Fixed { pt: 1.0 }, .Fixed { pt: 16.0 })
+        zoom_preset(mut v, "fit", "Einpassen", 76.0, 0.0, zoom)
+        zoom_preset(mut v, "actual", "1:1", 36.0, 1.0, zoom)
+    }
+}
+
+fn zoom_step(mut v: ui.View<Action>, key: str, label: str, shape: Glyph, enabled: bool, factor: f32) {
+    pressable(mut v, key, label, .Fixed { pt: 28.0 }, 26.0, .Bare, enabled, .Magnify(factor, 0.0, 0.0)) { mut v =>
+        glyph(mut v, "icon", shape, 13.0, INK)
+    }
+}
+
+fn zoom_preset(mut v: ui.View<Action>, key: str, label: str, w: f32, preset: f32, zoom: f32) {
+    let chosen = zoom == preset
+    choice(mut v, key, label, w, 26.0, chosen, true, .Zoom(preset)) { mut v, ink =>
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("name", label, v.style(lettering(12.0, ui.FACE_MEDIUM, if chosen { LEMON } else { ink })))
+        }
+    }
+}
+
+test "fit respects screen density and the limiting axis even for narrow images" {
+    let space = ui.Size { w: 864.0, h: 832.0 }
+    assert fit_zoom(original_frame(1600, 800, 0), space, 1.0) == 0.5
+    assert fit_zoom(original_frame(1600, 800, 0), space, 2.0) == 1.0
+    assert fit_zoom(original_frame(40, 20, 0), space, 1.0) == 1.0
+    assert fit_zoom(original_frame(1, 20000, 0), space, 1.0) == 0.04
+}
+
+fn visible_frame(state: Editor, photo: Photo) -> Frame {
+    if state.proof && state.proof_frame is .Some(frame) { return frame }
+    framing(photo.original_w, photo.original_h, preview_edits(state))
+}

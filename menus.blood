@@ -1,0 +1,69 @@
+namespace photoslop
+
+fn export_button(mut v: ui.View<Action>, state: Editor) {
+    let available = state.batch.mode == .Idle && !state.save_pending
+    let enabled = available && !state.over_limit && !state.export_failed
+    if state.files.len() < 2 {
+        push_button(mut v, "save", "Exportieren", "", shortcut("S"), .Fixed { pt: 184.0 }, 42.0, .Primary, enabled, .Export)
+        return
+    }
+    let style = v.style(ui.Style { radius: 10.0, clip_children: true })
+    let key = ui.Style { radius: 0.0, ..look_style(.Primary) }
+    v.row("split", ui.Box { w: .Hug, h: .Fixed { pt: 42.0 }, align: .Center, style }) { mut v =>
+        target(mut v, "save", "Aktuelles Foto exportieren", .Fixed { pt: 154.0 }, 42.0, key, 0u8, enabled, .Export) { mut v, _hot =>
+            v.row("label", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                v.text("title", "Exportieren", v.style(lettering(13.0, ui.FACE_BOLD, LEMON_INK)))
+                v.text("key", shortcut("S"), v.style(lettering(11.0, ui.FACE_REGULAR, look_hint(.Primary))))
+            }
+        }
+        target(mut v, "options", "Weitere Exportoptionen", .Fixed { pt: 42.0 }, 42.0, key, 0u8, available, .Popup(.Export)) { mut v, _hot =>
+            v.row("face", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.rect("line", ui.Box.fixed(1.0, 22.0).with_style(v.style(ui.Style { bg: .Some(look_hint(.Primary)) })))
+                v.spacer("margin", .Fixed { pt: 12.0 }, .Hug)
+                glyph(mut v, "arrow", .Down, 16.0, LEMON_INK)
+            }
+        }
+    }
+}
+
+fn popup(mut v: ui.View<Action>, state: Editor) {
+    if state.popup is .Recover | .Quit | .Replace | .Paste {
+        session_dialog(mut v, state)
+        return
+    }
+    let close = Action.Popup(.None)
+    v.key(.Escape, ui.Mods {}, close.clone())
+    let transparent = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, ui.FACE_REGULAR) })
+    v.button_box("dismiss", "Menü schließen", .Fill, .Fill, transparent, close)
+    let n = selected_count(state.files)
+    let series = state.popup == .Series
+    let right = if series { PANEL_W + 17.0 } else { 20.0 }
+    let bottom = if series { EXPORT_BAR_H + SERIES_H } else { EXPORT_BAR_H - 8.0 }
+    let pad = ui.Insets { right, bottom }
+    let card = v.style(ui.Style { bg: .Some(CHROME), radius: 13.0, border_w: 1.0, border: .Some(LIFTED) })
+    v.col("anchor", ui.Box { h: .Fill, justify: .End, align: .End, pad }) { mut v =>
+        v.col("options", ui.Box { w: .Fixed { pt: 324.0 }, gap: 3.0, pad: ui.Insets.all(6.0), style: card }) { mut v =>
+            if series {
+                menu_item(mut v, "auto", .Sparkle, if n > 0 { "Auswahl optimieren ($n)" } else { "Jedes Foto optimieren" }, "Belichtung und Kontrast je Foto berechnen", .BatchAuto)
+                menu_item(mut v, "look", .Layers, if n > 0 { "Look auf Auswahl übertragen" } else { "Look auf alle übertragen" }, "Licht, Farbe und Details dieses Fotos kopieren", .ApplyLook)
+            } else {
+                let title = if n > 0 { "Auswahl exportieren ($n)" } else { "Alle exportieren (${state.files.len()})" }
+                let output = state.doc.edits.output
+                let format = if output.format is .Some(f) { f.extension() } else { "Original · HEIC als JPEG" }
+                menu_item(mut v, "all", .Export, title, "$format · ${size_name(output)}", .BatchSave)
+            }
+        }
+    }
+}
+
+fn menu_item(mut v: ui.View<Action>, key: str, shape: Glyph, title: str, hint: str, action: Action) {
+    target(mut v, key, title, .Fill, 58.0, look_style(.Bare), 0u8, true, action) { mut v, hot =>
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 11.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            glyph(mut v, "icon", shape, 19.0, if hot { LEMON } else { SOFT })
+            v.col("label", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("title", title, v.style(lettering(13.0, ui.FACE_SEMIBOLD, INK)))
+                v.text("hint", hint, v.style(lettering(11.0, ui.FACE_REGULAR, MUTED)))
+            }
+        }
+    }
+}

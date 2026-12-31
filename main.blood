@@ -1,0 +1,48 @@
+namespace photoslop
+
+pub fn main() -> u8 {
+    provide { Codec, NativeInput, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        if args.is_empty() { return editor(args) }
+        if args[0] != "--help" && args[0] != "--export" {
+            return editor(args)
+        }
+        if args[0] == "--export" && (args.len() == 3 || args.len() == 4) {
+            let value = if args.len() == 4 { args[3] } else { "0" }
+            if (try std.num.parse_f32(value)) is .Ok(ev) && ev >= -2.0 && ev <= 2.0 {
+                return export_file(args[1], args[2], ev)
+            }
+            std.sys.Stdio.eprintln("Belichtung muss zwischen -2 und 2 EV liegen.")
+            return 1
+        }
+        std.sys.Stdio.eprintln("photoslop [Foto.jpg Foto2.png …]\nphotoslop --export Foto.jpg Kopie.jpg|Kopie.png|Kopie.webp [EV: -2 bis 2]")
+        if args[0] == "--help" { 0 } else { 1 }
+    }
+}
+
+fn export_file(input: str, output: str, ev: f32) -> u8 needs { Codec, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let start = std.perf.now_ns()
+        let (photo, _, original) = load_photo(input)?
+        let ext = std.path.extension(output) ?? ""
+        let format = if std.text.eq_ignore_ascii_case(ext, "png") { Format.Png }
+            else if std.text.eq_ignore_ascii_case(ext, "webp") { Format.Webp }
+            else if std.text.eq_ignore_ascii_case(ext, "jpg") || std.text.eq_ignore_ascii_case(ext, "jpeg") { Format.Jpeg }
+            else { std.sys.Stdio.eprintln("Als .jpg, .png oder .webp exportieren."); return 1 }
+        let loaded = std.perf.now_ns()
+        adjust(mut photo, Edits { ev })
+        let adjusted = std.perf.now_ns()
+        let (w, h) = (photo.w, photo.h)
+        let data = encode(move photo, Output { format: .Some(format) }, original)?
+        save_copy(data, output)?
+        let bytes = data.len()
+        let end = std.perf.now_ns()
+        std.sys.Stdio.eprintln("${w}x${h} · $bytes Bytes")
+        std.sys.Stdio.eprintln("Laden: ${(loaded - start) / 1000} µs · Belichtung: ${(adjusted - loaded) / 1000} µs · Export: ${(end - adjusted) / 1000} µs")
+        0u8
+    } catch {
+        std.sys.IoError { path, kind: .Exists } => { std.sys.Stdio.eprintln("Datei existiert bereits: $path"); 1u8 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Dateifehler: $path"); 1u8 }
+        e => { std.sys.Stdio.eprintln("Bildfehler: $e"); 1u8 }
+    }
+}

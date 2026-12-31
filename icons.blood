@@ -1,0 +1,247 @@
+namespace photoslop
+
+/// The app's own line icons, drawn on a 20 pt grid so every platform shows the same shapes.
+@derive(Copy, Eq)
+enum Glyph {
+    Pointer, Move, Type, Arrow, Highlighter, Segment, Rectangle, Ellipse, Pencil,
+    Pipette, Drop, Blackout, Adjust, Crop, Brush, Export, Sparkle, Eraser, Stamp, Mosaic, Rotate, Mirror, Halftone,
+    Restore, Target, Plus, Minus, Linked, Unlinked, Photo, Grid, Expand, Collapse, Right, Down, Layers,
+}
+
+const FULL_TURN: f32 = 6.2831853
+const QUARTER: f32 = 1.5707963
+
+fn glyph(mut v: ui.View<Action>, key: str, shape: Glyph, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _t =>
+        let pen = Pen { unit: size / 20.0, stroke: ui.canvas.StrokeStyle { width: 1.5 * std.f32.clamp(size / 20.0, 0.8, 1.3), ink, caps: ui.CAP_ROUND } }
+        match shape {
+            .Move => {
+                pen.path(mut c, [(2.0, 10.0), (18.0, 10.0)])
+                pen.path(mut c, [(10.0, 2.0), (10.0, 18.0)])
+                pen.path(mut c, [(5.0, 7.0), (2.0, 10.0), (5.0, 13.0)])
+                pen.path(mut c, [(15.0, 7.0), (18.0, 10.0), (15.0, 13.0)])
+                pen.path(mut c, [(7.0, 5.0), (10.0, 2.0), (13.0, 5.0)])
+                pen.path(mut c, [(7.0, 15.0), (10.0, 18.0), (13.0, 15.0)])
+            }
+            .Pointer => {
+                pen.path(mut c, [(3.5, 2.5), (16.9, 9.1), (10.7, 10.7), (9.1, 16.9), (3.5, 2.5)])
+                pen.path(mut c, [(10.7, 10.7), (16.4, 16.4)])
+            }
+            .Arrow => {
+                pen.path(mut c, [(3.7, 16.3), (16.3, 3.7)])
+                pen.path(mut c, [(6.8, 3.7), (16.3, 3.7), (16.3, 13.2)])
+            }
+            .Highlighter => {
+                pen.path(mut c, [(5.0, 10.6), (12.9, 2.7), (17.3, 7.1), (9.4, 15.0), (5.0, 10.6)])
+                pen.path(mut c, [(6.2, 11.8), (3.1, 14.9), (6.6, 14.9), (8.0, 13.5)])
+                pen.solid(1.8).path(mut c, [(2.4, 17.5), (13.8, 17.5)])
+            }
+            .Segment => {
+                pen.arc(mut c, (4.0, 16.0), 1.5, 0.0, FULL_TURN)
+                pen.arc(mut c, (16.0, 4.0), 1.5, 0.0, FULL_TURN)
+                pen.path(mut c, [(5.1, 14.9), (14.9, 5.1)])
+            }
+            .Rectangle => {
+                pen.path(mut c, [(4.5, 4.0), (15.5, 4.0)])
+                pen.path(mut c, [(4.5, 16.0), (15.5, 16.0)])
+                pen.path(mut c, [(2.5, 6.0), (2.5, 14.0)])
+                pen.path(mut c, [(17.5, 6.0), (17.5, 14.0)])
+                pen.arc(mut c, (4.5, 6.0), 2.0, QUARTER * 2.0, QUARTER * 3.0)
+                pen.arc(mut c, (15.5, 6.0), 2.0, -QUARTER, 0.0)
+                pen.arc(mut c, (15.5, 14.0), 2.0, 0.0, QUARTER)
+                pen.arc(mut c, (4.5, 14.0), 2.0, QUARTER, QUARTER * 2.0)
+            }
+            .Ellipse => pen.arc(mut c, (10.0, 10.0), 7.0, 0.0, FULL_TURN)
+            .Pencil => {
+                pen.path(mut c, [(2.6, 17.4), (3.7, 12.9), (13.7, 2.9)])
+                pen.curve(mut c, (13.7, 2.9), (14.8, 1.8), (15.9, 2.9))
+                pen.path(mut c, [(15.9, 2.9), (17.1, 4.1)])
+                pen.curve(mut c, (17.1, 4.1), (18.2, 5.2), (17.1, 6.3))
+                pen.path(mut c, [(17.1, 6.3), (7.1, 16.3), (2.6, 17.4)])
+                pen.path(mut c, [(11.8, 4.8), (15.2, 8.2)])
+                pen.path(mut c, [(3.7, 12.9), (7.1, 16.3)])
+            }
+            .Type => {
+                pen.path(mut c, [(3.0, 6.0), (3.0, 3.0), (17.0, 3.0), (17.0, 6.0)])
+                pen.path(mut c, [(10.0, 3.0), (10.0, 17.0)])
+                pen.path(mut c, [(6.5, 17.0), (13.5, 17.0)])
+            }
+            .Pipette => {
+                pen.path(mut c, [(10.5, 6.7), (14.2, 3.0)])
+                pen.arc(mut c, (15.6, 4.4), 2.0, -1.5 * QUARTER, 0.5 * QUARTER)
+                pen.path(mut c, [(17.0, 5.8), (13.3, 9.5)])
+                pen.path(mut c, [(8.6, 4.8), (15.2, 11.4)])
+                pen.path(mut c, [(9.7, 5.9), (3.4, 12.2), (3.4, 14.8), (2.3, 17.7), (5.2, 16.6), (7.8, 16.6), (14.1, 10.3)])
+            }
+            .Drop => {
+                pen.curve(mut c, (10.0, 2.0), (4.0, 9.0), (4.0, 12.0))
+                pen.arc(mut c, (10.0, 12.0), 6.0, 0.0, QUARTER * 2.0)
+                pen.curve(mut c, (16.0, 12.0), (16.0, 9.0), (10.0, 2.0))
+                pen.arc(mut c, (10.0, 12.0), 3.0, QUARTER, QUARTER * 2.0)
+            }
+            .Blackout => {
+                for y in [6.0f32, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0] { pen.path(mut c, [(2.0, y), (18.0, y)]) }
+            }
+            .Grid => {
+                for x in [2.0f32, 12.0] {
+                    for y in [2.0f32, 12.0] {
+                        pen.path(mut c, [(x, y), (x + 6.0, y), (x + 6.0, y + 6.0), (x, y + 6.0), (x, y)])
+                    }
+                }
+            }
+            .Expand | .Collapse => {
+                for x in [-1.0f32, 1.0] {
+                    for y in [-1.0f32, 1.0] {
+                        let corner = if shape == .Expand { 8.0f32 } else { 2.0f32 }
+                        let end = 10.0 - corner
+                        pen.path(mut c, [(10.0 + x * end, 10.0 + y * corner), (10.0 + x * corner, 10.0 + y * corner), (10.0 + x * corner, 10.0 + y * end)])
+                    }
+                }
+            }
+            .Right => pen.path(mut c, [(7.0, 4.0), (13.0, 10.0), (7.0, 16.0)])
+            .Down => pen.path(mut c, [(4.0, 7.0), (10.0, 13.0), (16.0, 7.0)])
+            .Layers => {
+                pen.path(mut c, [(2.0, 6.0), (10.0, 2.0), (18.0, 6.0), (10.0, 10.0), (2.0, 6.0)])
+                pen.path(mut c, [(2.0, 10.0), (10.0, 14.0), (18.0, 10.0)])
+                pen.path(mut c, [(2.0, 14.0), (10.0, 18.0), (18.0, 14.0)])
+            }
+            .Adjust => draw_adjust(mut c, pen)
+            .Crop => {
+                pen.path(mut c, [(5.5, 2.0), (5.5, 14.5), (18.0, 14.5)])
+                pen.path(mut c, [(2.0, 5.5), (14.5, 5.5), (14.5, 18.0)])
+            }
+            .Brush => {
+                pen.path(mut c, [(9.6, 8.8), (15.6, 2.9)])
+                pen.path(mut c, [(11.2, 10.4), (17.1, 4.4)])
+                pen.curve(mut c, (15.6, 2.9), (17.7, 1.6), (17.1, 4.4))
+                pen.curve(mut c, (9.6, 8.8), (5.4, 8.2), (5.0, 12.6))
+                pen.curve(mut c, (5.0, 12.6), (4.8, 15.4), (2.4, 16.4))
+                pen.curve(mut c, (2.4, 16.4), (11.4, 18.8), (11.2, 10.4))
+            }
+            .Export => {
+                pen.path(mut c, [(10.0, 12.5), (10.0, 2.5)])
+                pen.path(mut c, [(6.2, 6.3), (10.0, 2.5), (13.8, 6.3)])
+                pen.path(mut c, [(3.0, 11.5), (3.0, 17.0), (17.0, 17.0), (17.0, 11.5)])
+            }
+            .Sparkle => draw_sparkle(mut c, pen)
+            .Eraser => {
+                pen.path(mut c, [(7.4, 16.6), (2.6, 11.8), (11.6, 2.8), (17.4, 8.6), (9.4, 16.6)])
+                pen.path(mut c, [(6.9, 7.5), (12.7, 13.3)])
+                pen.path(mut c, [(7.4, 16.6), (17.5, 16.6)])
+            }
+            .Stamp => {
+                pen.arc(mut c, (10.0, 4.8), 2.7, 0.0, FULL_TURN)
+                pen.path(mut c, [(8.7, 7.3), (8.2, 11.0)])
+                pen.path(mut c, [(11.3, 7.3), (11.8, 11.0)])
+                pen.path(mut c, [(3.5, 11.0), (16.5, 11.0), (16.5, 14.4), (3.5, 14.4), (3.5, 11.0)])
+                pen.path(mut c, [(3.5, 17.6), (16.5, 17.6)])
+            }
+            .Mosaic => draw_mosaic(mut c, pen)
+            .Rotate => {
+                pen.arc(mut c, (10.0, 11.0), 6.5, 0.0, QUARTER * 3.0)
+                pen.path(mut c, [(8.8, 1.8), (11.5, 4.5), (8.8, 7.2)])
+            }
+            .Restore => {
+                pen.arc(mut c, (10.0, 11.0), 6.5, -QUARTER, QUARTER * 2.0)
+                pen.path(mut c, [(11.2, 1.8), (8.5, 4.5), (11.2, 7.2)])
+            }
+            .Mirror => {
+                pen.path(mut c, [(10.0, 2.5), (10.0, 17.5)])
+                pen.path(mut c, [(7.0, 5.0), (7.0, 15.0), (1.8, 15.0), (7.0, 5.0)])
+                pen.path(mut c, [(13.0, 5.0), (13.0, 15.0), (18.2, 15.0), (13.0, 5.0)])
+            }
+            .Halftone => {
+                pen.arc(mut c, (10.0, 10.0), 7.2, 0.0, FULL_TURN)
+                pen.solid(7.2).arc(mut c, (10.0, 10.0), 3.6, -QUARTER, QUARTER)
+            }
+            .Target => {
+                pen.arc(mut c, (10.0, 10.0), 5.2, 0.0, FULL_TURN)
+                pen.path(mut c, [(10.0, 2.0), (10.0, 7.0)])
+                pen.path(mut c, [(10.0, 13.0), (10.0, 18.0)])
+                pen.path(mut c, [(2.0, 10.0), (7.0, 10.0)])
+                pen.path(mut c, [(13.0, 10.0), (18.0, 10.0)])
+            }
+            .Minus => pen.path(mut c, [(4.0, 10.0), (16.0, 10.0)])
+            .Plus => {
+                pen.path(mut c, [(4.0, 10.0), (16.0, 10.0)])
+                pen.path(mut c, [(10.0, 4.0), (10.0, 16.0)])
+            }
+            .Linked => {
+                draw_chain(mut c, pen, 0.0)
+                pen.path(mut c, [(7.0, 10.0), (13.0, 10.0)])
+            }
+            .Unlinked => draw_chain(mut c, pen, 1.2)
+            .Photo => {
+                pen.path(mut c, [(2.0, 3.5), (18.0, 3.5), (18.0, 16.5), (2.0, 16.5), (2.0, 3.5)])
+                pen.path(mut c, [(2.0, 14.0), (7.0, 9.0), (11.2, 13.2), (13.4, 11.0), (18.0, 15.6)])
+                pen.arc(mut c, (13.4, 7.2), 1.4, 0.0, FULL_TURN)
+            }
+        }
+    }
+}
+
+fn draw_adjust(mut c: ui.canvas.Ctx, pen: Pen) {
+    pen.path(mut c, [(2.0, 6.3), (9.0, 6.3)])
+    pen.arc(mut c, (11.8, 6.3), 2.7, 0.0, FULL_TURN)
+    pen.path(mut c, [(14.6, 6.3), (18.0, 6.3)])
+    pen.path(mut c, [(2.0, 13.7), (5.4, 13.7)])
+    pen.arc(mut c, (8.2, 13.7), 2.7, 0.0, FULL_TURN)
+    pen.path(mut c, [(11.0, 13.7), (18.0, 13.7)])
+}
+
+/// Two halves of a chain link, pulled apart by `gap` on either side.
+fn draw_chain(mut c: ui.canvas.Ctx, pen: Pen, gap: f32) {
+    let left = 5.5 - gap
+    let right = 14.5 + gap
+    pen.path(mut c, [(left + 2.5, 6.0), (left, 6.0)])
+    pen.arc(mut c, (left, 10.0), 4.0, QUARTER, QUARTER * 3.0)
+    pen.path(mut c, [(left, 14.0), (left + 2.5, 14.0)])
+    pen.path(mut c, [(right - 2.5, 6.0), (right, 6.0)])
+    pen.arc(mut c, (right, 10.0), 4.0, -QUARTER, QUARTER)
+    pen.path(mut c, [(right, 14.0), (right - 2.5, 14.0)])
+}
+
+fn draw_sparkle(mut c: ui.canvas.Ctx, pen: Pen) {
+    let center: (f32, f32) = (8.6, 11.0)
+    let tips: [(f32, f32); 5] = [(8.6, 3.4), (16.2, 11.0), (8.6, 18.6), (1.0, 11.0), (8.6, 3.4)]
+    for i in 0..4 { pen.curve(mut c, tips[i], center, tips[i + 1]) }
+    pen.path(mut c, [(16.4, 1.6), (16.4, 6.0)])
+    pen.path(mut c, [(14.2, 3.8), (18.6, 3.8)])
+}
+
+fn draw_mosaic(mut c: ui.canvas.Ctx, pen: Pen) {
+    let cell = 4.8
+    let full = pen.solid(cell)
+    let faint = Pen { stroke: ui.canvas.StrokeStyle { ink: CHROME.mix_srgb(pen.stroke.ink, 0.38), ..full.stroke }, ..full }
+    for i in 0..9 {
+        let x = 2.4 + (i % 3).to_f32() * 5.2
+        let y = 2.4 + (i / 3).to_f32() * 5.2 + cell / 2.0
+        let square = [(x, y), (x + cell, y)]
+        if i % 2 == 0 { full.path(mut c, square) } else { faint.path(mut c, square) }
+    }
+}
+
+/// Draws in grid units, so shapes stay readable numbers at any size.
+@derive(Copy)
+struct Pen { unit: f32, stroke: ui.canvas.StrokeStyle }
+
+fn Pen.at(pen: Pen, p: (f32, f32)) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(p.0 * pen.unit, p.1 * pen.unit)
+}
+
+fn Pen.path(pen: Pen, mut c: ui.canvas.Ctx, points: [(f32, f32)]) {
+    for i in 1..points.len() { c.line(pen.at(points[i - 1]), pen.at(points[i]), pen.stroke) }
+}
+
+fn Pen.curve(pen: Pen, mut c: ui.canvas.Ctx, from: (f32, f32), bend: (f32, f32), to: (f32, f32)) {
+    c.quad_bezier(pen.at(from), pen.at(bend), pen.at(to), pen.stroke)
+}
+
+fn Pen.arc(pen: Pen, mut c: ui.canvas.Ctx, center: (f32, f32), radius: f32, from: f32, to: f32) {
+    c.arc(pen.at(center), radius * pen.unit, from, to, pen.stroke)
+}
+
+/// A flat-ended pen this many grid units wide, for filling areas.
+fn Pen.solid(pen: Pen, width: f32) -> Pen {
+    Pen { stroke: ui.canvas.StrokeStyle { width: width * pen.unit, caps: 0u32, ..pen.stroke }, ..pen }
+}
