@@ -1,0 +1,119 @@
+namespace photoslop
+
+// The crop and all transforms are affine. Keep the three corners at creation so
+// a mark can be projected through the original, even after a later rotated crop.
+@derive(Copy, Eq, std.Json)
+struct Plane {
+    origin: Point = Point { x: 0.0, y: 0.0 },
+    right: Point = Point { x: 1.0, y: 0.0 },
+    bottom: Point = Point { x: 0.0, y: 1.0 },
+}
+
+fn canvas_plane(w: u32, h: u32, e: Edits) -> Plane {
+    let frame = framing(w,h,e)
+    let t = photo_transform(w,h,e)
+    let unit = Plane {}
+    Plane {
+        origin: mapped_point(unit.origin,frame,e,t),
+        right: mapped_point(unit.right,frame,e,t),
+        bottom: mapped_point(unit.bottom,frame,e,t),
+    }
+}
+
+fn current_plane(state: Editor) -> Plane {
+    if state.photo is .Some(photo) { return canvas_plane(photo.original_w, photo.original_h, state.doc.edits) }
+    Plane {}
+}
+
+fn Point.minus(p: Point, q: Point) -> Point { Point { x: p.x-q.x, y: p.y-q.y } }
+fn Point.length(p: Point) -> f32 { std.f32.sqrt(p.x*p.x + p.y*p.y) }
+fn Point.cross(p: Point, q: Point) -> f32 { p.x*q.y - p.y*q.x }
+
+fn Plane.local(plane: Plane, p: Point) -> Point {
+    let u = plane.right.minus(plane.origin)
+    let v = plane.bottom.minus(plane.origin)
+    let d = p.minus(plane.origin)
+    let det = u.cross(v)
+    if det == 0.0 { return Point { x: 0.0, y: 0.0 } }
+    Point { x: d.cross(v)/det, y: u.cross(d)/det }
+}
+
+fn Plane.at(plane: Plane, x: f32, y: f32) -> Point {
+    let u = plane.right.minus(plane.origin)
+    let v = plane.bottom.minus(plane.origin)
+    Point { x: plane.origin.x + x*u.x + y*v.x, y: plane.origin.y + x*u.y + y*v.y }
+}
+
+fn project(plane: Plane, current: Plane, w: f32, h: f32) -> Plane {
+    let a = current.local(plane.origin)
+    let b = current.local(plane.right)
+    let c = current.local(plane.bottom)
+    Plane {
+        origin: Point { x: a.x*w, y: a.y*h },
+        right: Point { x: b.x*w, y: b.y*h },
+        bottom: Point { x: c.x*w, y: c.y*h },
+    }
+}
+
+fn Plane.size(plane: Plane) -> ui.Size {
+    ui.Size { w: std.f32.max(1.0,plane.right.minus(plane.origin).length()), h: std.f32.max(1.0,plane.bottom.minus(plane.origin).length()) }
+}
+
+fn mark_end(mark: Mark, size: ui.Size) -> Point {
+    if mark.kind != .Text { return mark.b }
+    let em = mark.weight * std.f32.min(size.w,size.h) / 100.0
+    let lines = mark.text.split("\n")
+    let longest = 0u64
+    for line in lines {
+        let count = 0u64
+        for _ch in line.chars() { count += 1 }
+        longest = std.num.max(longest, count)
+    }
+    Point { x: mark.a.x + em * (longest.to_f32()*0.62+0.4) / size.w, y: mark.a.y + em*LABEL_PITCH*lines.len().to_f32() / size.h }
+}
+
+fn mark_outline(mut v: ui.View<Action>, state: Editor, size: ui.Size) {
+    let mark = state.pen
+    if mark.kind == .Pencil && !state.moving_marks { return }
+    let plane = project(mark.plane,current_plane(state),size.w,size.h)
+    let dim = plane.size()
+    let b = mark_end(mark,dim)
+    let left = std.f32.min(mark.a.x,b.x)-5.0/dim.w
+    let top = std.f32.min(mark.a.y,b.y)-5.0/dim.h
+    let right = std.f32.max(mark.a.x,b.x)+5.0/dim.w
+    let bottom = std.f32.max(mark.a.y,b.y)+5.0/dim.h
+    let points = [plane.at(left,top),plane.at(right,top),plane.at(right,bottom),plane.at(left,bottom)]
+    v.canvas("selection",size) { mut c, _t =>
+        for pen in [ui.canvas.StrokeStyle { width: 2.5, ink: PIT }, ui.canvas.StrokeStyle { width: 1.0, ink: LEMON }] {
+            for i in 0..4 {
+                let p = points[i]
+                let q = points[(i+1)%4]
+                c.line(ui.canvas.Pt.new(p.x,p.y),ui.canvas.Pt.new(q.x,q.y),pen)
+            }
+        }
+    }
+}
+
+test "a mark stays pinned to its source through rotation, flip and rotated cropping" {
+    let source = canvas_plane(1200,800,Edits { crop: .Square })
+    let view = canvas_plane(1200,800,Edits { turns: 1, mirrored: true, angle: -3.0, crop: .Free, crop_angle: 19.0 })
+    let projected = project(source,view,400.0,600.0)
+    let at = projected.at(0.65,0.3)
+    let original = view.at(at.x/400.0,at.y/600.0)
+    assert original.minus(source.at(0.65,0.3)).length() < 0.00001
+}
+
+// Constrain in displayed pixels, not in fractions of a non-square photograph.
+// Preserve the drag quadrant and shorten both sides together at an image edge.
+fn shape_corner(ev: ui.DragEvent, constrained: bool) -> Point {
+    if !constrained { return Point { x: ev.ratio_x(), y: ev.ratio_y() } }
+    let x = ev.start_x - ev.rect.x
+    let y = ev.start_y - ev.rect.y
+    let room_x = if ev.dx < 0.0 { x } else { ev.rect.w - x }
+    let room_y = if ev.dy < 0.0 { y } else { ev.rect.h - y }
+    let extent = std.f32.max(std.f32.abs(ev.dx), std.f32.abs(ev.dy))
+    let side = std.f32.min(extent, std.f32.min(room_x, room_y))
+    let dx = if ev.dx < 0.0 { -side } else { side }
+    let dy = if ev.dy < 0.0 { -side } else { side }
+    Point { x: ui.clamp01((x + dx) / ev.rect.w), y: ui.clamp01((y + dy) / ev.rect.h) }
+}

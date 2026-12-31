@@ -1,0 +1,239 @@
+namespace photoslop
+
+// A crop can span several edits, including undo/redo. Keep only the edit
+// history, never a copy of the photo, strokes or markup layers.
+struct CropCheckpoint {
+    edits: Edits,
+    undo: Vec<Edits>,
+    redo: Vec<Edits>,
+}
+
+fn reset_crop_session(mut state: Editor) {
+    state.crop_start = if state.tab == .Schnitt {
+        .Some(CropCheckpoint { edits: state.doc.edits, undo: state.doc.undo.clone(), redo: state.doc.redo.clone() })
+    } else { .None }
+}
+
+fn cancel_crop(mut state: Editor) {
+    let .Some(start) = state.crop_start.take() else { return }
+    state.doc.undo = move start.undo
+    state.doc.redo = move start.redo
+    if state.doc.edits == start.edits { return }
+    state.doc.edits = start.edits
+    state.status = ""
+    invalidate_export(mut state, std.perf.now_ns())
+}
+
+@derive(Copy)
+struct Selection {
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0,
+    c: f32 = 1.0, s: f32 = 0.0, angle: f32 = 0.0,
+    left: bool = false, right: bool = false, top: bool = false, bottom: bool = false,
+    moving: bool = false, rotating: bool = false, fresh: bool = true,
+}
+
+// Center and two local axes shared by drawing, hit testing and resampling.
+fn Selection.point(box: Selection, u: f32, v: f32) -> ui.canvas.Pt {
+    let x = (u - 0.5) * box.w
+    let y = (v - 0.5) * box.h
+    ui.canvas.Pt.new(box.x + x * box.c - y * box.s, box.y + x * box.s + y * box.c)
+}
+
+fn Selection.bounds(box: Selection) -> (f32, f32) {
+    let c = std.f32.abs(box.c)
+    let s = std.f32.abs(box.s)
+    (box.w * c + box.h * s, box.w * s + box.h * c)
+}
+
+fn selection_box(e: Edits, w: f32, h: f32) -> Selection {
+    let rad = e.crop_angle * 0.017453293
+    let box = Selection { w: w * e.crop_w / 100.0, h: h * e.crop_h / 100.0,
+        angle: e.crop_angle, c: std.f32.cos(rad), s: std.f32.sin(rad) }
+    let (bw, bh) = box.bounds()
+    let fit = std.f32.min(1.0, std.f32.min(w / bw, h / bh))
+    box.w *= fit
+    box.h *= fit
+    box.x = w * 0.5 + (w - bw * fit) * (e.crop_x / 100.0 - 0.5)
+    box.y = h * 0.5 + (h - bh * fit) * (e.crop_y / 100.0 - 0.5)
+    box
+}
+
+fn Selection.knob(box: Selection, w: f32, h: f32) -> ui.canvas.Pt {
+    let outside = box.point(0.5, -21.0 / box.h)
+    if outside.x >= 12.0 && outside.y >= 12.0 && outside.x <= w - 12.0 && outside.y <= h - 12.0 { return outside }
+    box.point(0.5, std.f32.min(0.25, 21.0 / box.h))
+}
+
+fn begin_selection(e: Edits, ev: ui.DragEvent) -> Selection {
+    let x = ev.start_x - ev.rect.x
+    let y = ev.start_y - ev.rect.y
+    let box = selection_box(e, ev.rect.w, ev.rect.h)
+    let dx = (x - box.x) * box.c + (y - box.y) * box.s
+    let dy = (y - box.y) * box.c - (x - box.x) * box.s
+    if e.crop == .Free && box.knob(ev.rect.w, ev.rect.h).dist(ui.canvas.Pt.new(x, y)) <= 13.0 {
+        box.rotating = true
+        return box
+    }
+    if e.crop == .Free && std.f32.abs(dx) <= box.w * 0.5 + 9.0 && std.f32.abs(dy) <= box.h * 0.5 + 9.0 {
+        let inner_w = box.w * 0.5 - std.f32.min(9.0, box.w / 3.0)
+        let inner_h = box.h * 0.5 - std.f32.min(9.0, box.h / 3.0)
+        box.left = dx <= -inner_w
+        box.right = dx >= inner_w
+        box.top = dy <= -inner_h
+        box.bottom = dy >= inner_h
+        box.moving = !(box.left || box.right || box.top || box.bottom)
+        return box
+    }
+    Selection { x, y, right: true, bottom: true }
+}
+
+fn resize_selection(mut e: Edits, box: Selection, ev: ui.DragEvent) {
+    let w = ev.rect.w
+    let h = ev.rect.h
+    if box.rotating {
+        let x = ev.start_x - ev.rect.x - box.x
+        let y = ev.start_y - ev.rect.y - box.y
+        let angle = std.f64.atan2((x * ev.dy - y * ev.dx).to_f64(), (x * (x + ev.dx) + y * (y + ev.dy)).to_f64())
+        let degrees = std.f32.round((box.angle + angle.to_f32() * 57.29578) * 10.0) / 10.0
+        if degrees > 180.0 { degrees -= 360.0 }
+        if degrees < -180.0 { degrees += 360.0 }
+        e.crop_angle = degrees
+        return
+    }
+    let target = box
+    if box.moving {
+        target.x += ev.dx
+        target.y += ev.dy
+    } else {
+        let dx = ev.dx * box.c + ev.dy * box.s
+        let dy = ev.dy * box.c - ev.dx * box.s
+        if !(box.left || box.right) { dx = 0.0 }
+        if !(box.top || box.bottom) { dy = 0.0 }
+        if box.w == 0.0 {
+            dx = std.f32.clamp(dx, -box.x, w - box.x)
+            dy = std.f32.clamp(dy, -box.y, h - box.y)
+        }
+        target.x += (dx * box.c - dy * box.s) * 0.5
+        target.y += (dy * box.c + dx * box.s) * 0.5
+        target.w = std.f32.min(w, std.f32.abs(box.w + (if box.left { -dx } else { dx })))
+        target.h = std.f32.min(h, std.f32.abs(box.h + (if box.top { -dy } else { dy })))
+        if target.w < w * 0.01 || target.h < h * 0.01 { return }
+        e.crop = .Free
+        e.crop_angle = box.angle
+        e.crop_w = target.w / w * 100.0
+        e.crop_h = target.h / h * 100.0
+    }
+    let (bw, bh) = target.bounds()
+    e.crop_x = if bw >= w { 50.0 } else { ui.clamp01((target.x - bw * 0.5) / (w - bw)) * 100.0 }
+    e.crop_y = if bh >= h { 50.0 } else { ui.clamp01((target.y - bh * 0.5) / (h - bh)) * 100.0 }
+}
+
+fn shade(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, b: f32, dim: ui.Color) {
+    if r <= x || b <= y { return }
+    let a = ui.canvas.Pt.new(x, y)
+    let opposite = ui.canvas.Pt.new(r, b)
+    c.tri_solid(a, ui.canvas.Pt.new(r, y), opposite, dim, 0)
+    c.tri_solid(a, opposite, ui.canvas.Pt.new(x, b), dim, 0)
+}
+
+fn crop_overlay(mut v: ui.View<Action>, size: ui.Size, e: Edits) {
+    let free = e.crop == .Free
+    let box = if free { selection_box(e, size.w, size.h) } else { Selection { x: size.w * 0.5, y: size.h * 0.5, w: size.w, h: size.h } }
+    v.canvas("thirds", size) { mut c, _t =>
+        let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(255, 255, 255, 0.5) }
+        if free {
+            let dim = ui.Color.srgb(0, 0, 0, 0.58)
+            let (bw, bh) = box.bounds()
+            let left = box.x - bw * 0.5
+            let top = box.y - bh * 0.5
+            shade(mut c, 0.0, 0.0, size.w, top, dim)
+            shade(mut c, 0.0, top + bh, size.w, size.h, dim)
+            shade(mut c, 0.0, top, left, top + bh, dim)
+            shade(mut c, left + bw, top, size.w, top + bh, dim)
+            let grip = ui.canvas.StrokeStyle { width: 3.0, ink: LEMON }
+            let corners = [box.point(0.0, 0.0), box.point(1.0, 0.0), box.point(1.0, 1.0), box.point(0.0, 1.0)]
+            for i in 0..4 {
+                let a = corners[i]
+                let b = corners[(i + 1) % 4]
+                let outside = if (b.x - a.x) * (b.y - a.y) > 0.0 { ui.canvas.Pt.new(b.x, a.y) } else { ui.canvas.Pt.new(a.x, b.y) }
+                c.tri_solid(a, outside, b, dim, 0)
+                c.line(a, b, grid)
+                let fraction = std.f32.min(0.25, 16.0 / a.dist(b))
+                c.line(a, ui.canvas.Pt.new(a.x + (b.x - a.x) * fraction, a.y + (b.y - a.y) * fraction), grip)
+                c.line(b, ui.canvas.Pt.new(b.x + (a.x - b.x) * fraction, b.y + (a.y - b.y) * fraction), grip)
+            }
+            let knob = box.knob(size.w, size.h)
+            c.line(box.point(0.5, 0.0), knob, grip)
+            c.arc(knob, 6.0, 0.0, FULL_TURN, ui.canvas.StrokeStyle { width: 12.0, ink: PIT })
+            c.arc(knob, 11.0, 0.0, FULL_TURN, ui.canvas.StrokeStyle { width: 1.5, ink: LEMON })
+            c.arc(knob, 5.0, -QUARTER, QUARTER * 2.0, ui.canvas.StrokeStyle { width: 1.5, ink: LEMON })
+            c.line(ui.canvas.Pt.new(knob.x, knob.y - 5.0), ui.canvas.Pt.new(knob.x - 3.0, knob.y - 7.5), grip)
+        }
+        for i in 1..3 {
+            let f = i.to_f32() / 3.0
+            c.line(box.point(f, 0.0), box.point(f, 1.0), grid)
+            c.line(box.point(0.0, f), box.point(1.0, f), grid)
+        }
+    }
+}
+test "drawing a free crop backwards preserves bounds and undoes in one step" {
+    let s = Editor {}
+    let ev = ui.DragEvent { kind: .Start, rect: ui.Rect { x: 10.0, y: 20.0, w: 400.0, h: 200.0 },
+        start_x: 310.0, start_y: 170.0, x: 310.0, y: 170.0, dx: 0.0, dy: 0.0 }
+    edit(mut s, .Selection(ev), 1)
+    ev.kind = .Move
+    ev.dx = -100.0
+    ev.dy = -50.0
+    edit(mut s, .Selection(ev), 2)
+    ev.dx = -200.0
+    ev.dy = -100.0
+    edit(mut s, .Selection(ev), 3)
+    assert framing(4000, 2000, s.doc.edits) == Frame { x: 1000, y: 500, w: 2000, h: 1000 }
+    edit(mut s, .Undo, 4)
+    assert s.doc.edits.crop == .Original
+}
+
+test "rotating the crop samples the same source pixels as the retouch brush" {
+    let src = image.Image { w: 5, h: 5, pixels: Vec.filled<u8>(100, 255) }
+    for i in 0..25 { src.pixels[i * 4] = i.to_u8() }
+    let edits = Edits { crop: .Free, crop_w: 60.0, crop_h: 60.0, crop_angle: 90.0 }
+    let out = render(src, edits)?
+    assert out.w == 3 && out.h == 3
+    assert out.pixels[0] == 8 && out.pixels[8] == 18 && out.pixels[32] == 16
+    let at = source_point(Point { x: 0.5, y: 0.5 }, framing(5, 5, edits), edits, 5, 5)
+    assert at == Point { x: 0.5, y: 0.5 }
+}
+
+test "rotated crop stays inside the photo and never resizes the stored rectangle" {
+    let edits = Edits { crop: .Free, crop_w: 94.0, crop_h: 73.0, crop_x: 0.0, crop_y: 100.0 }
+    for degrees in [-170.0f32, -40.0, 29.0, 90.0, 135.0] {
+        let box = selection_box(Edits { crop_angle: degrees, ..edits }, 800.0, 340.0)
+        for u in [0.0f32, 1.0] {
+            for v in [0.0f32, 1.0] {
+                let p = box.point(u, v)
+                assert p.x >= -0.001 && p.y >= -0.001 && p.x <= 800.001 && p.y <= 340.001
+            }
+        }
+    }
+    let original = selection_box(edits, 800.0, 340.0)
+    assert original.w == 752.0
+}
+
+test "canceling a crop restores the previous crop and both history branches" {
+    let s = Editor { tab: .Schnitt }
+    edit(mut s, .Crop(.Square), 1)
+    edit(mut s, .Exposure(0.5), 2)
+    edit(mut s, .Undo, 3)
+    let previous = s.doc.edits
+    reset_crop_session(mut s)
+    edit(mut s, .Crop(.Free), 4)
+    edit(mut s, .CropAngle(12.0), 5)
+    edit(mut s, .Rotate, 6)
+    cancel_crop(mut s)
+    assert s.doc.edits == previous
+    edit(mut s, .Redo, 7)
+    assert s.doc.edits == Edits { ev: 0.5, ..previous }
+    edit(mut s, .Undo, 8)
+    edit(mut s, .Undo, 9)
+    assert s.doc.edits == Edits {}
+}

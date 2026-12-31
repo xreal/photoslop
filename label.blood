@@ -1,0 +1,197 @@
+namespace photoslop
+
+fn install_label_fonts(mut window: ui.Window) needs { ui.WindowHost } {
+    let names = if std.os.macos() { ["HelveticaNeue-Bold", "Georgia-Bold", "Menlo-Bold"] }
+        else if std.os.linux() { ["sans-serif", "serif", "monospace"] }
+        else { ["Arial", "Georgia", "Consolas"] }
+    for i in 0..3 {
+        let _ = window.font(ui.FACE_USER + i.to_u8(), names[i], ui.FACE_BOLD)
+    }
+}
+
+const LABEL_PITCH: f32 = 1.45
+const LABEL_MIN_W: f32 = 60.0
+const LABEL_MAX_BYTES: u64 = 512
+
+fn focus_label(mut scene: ui.Scene<Action>, mut state: Editor) {
+    let fields = scene.slab.v.fields
+    for i in 0..fields.len() {
+        if fields[i].id == scene.focused() { state.label_row = i; return }
+    }
+    if state.label_row >= fields.len() { return }
+    let id = fields[state.label_row].id
+    scene.input_with(mut state, .Focus { id }, draw, enqueue)
+}
+
+// Each line is a native field; the document and its history keep a single mark.
+fn label_key(mut state: Editor, mut scene: ui.Scene<Action>, mut window: ui.Window, event: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    let key = ui.engine.mac_key(event.a)
+    let mods = ui.engine.mac_mods(event.mods)
+    if mods.cmd || mods.opt || mods.ctrl { return false }
+    if key is .Enter {
+        if !mods.shift { return false }
+    } else if mods.shift || !(key is .Backspace | .Delete | .Up | .Down) { return false }
+    let .Some(sel) = ui.engine.prior_field_sel(scene, scene.focused()) else { return false }
+    focus_label(mut scene, mut state)
+    let lines = state.pen.text.split("\n")
+    let row = state.label_row
+    if row >= lines.len() || sel.end() > lines[row].len() { return false }
+    let offset = 0u64
+    for i in 0..row { offset += lines[i].len() + 1 }
+    let text = state.pen.text
+    let pos = offset + sel.caret
+    let caret = sel.caret
+    match key {
+        .Enter => {
+            if text.len() >= LABEL_MAX_BYTES && sel.empty() {
+                state.status = "Beschriftung zu lang."
+                scene.invalidate()
+                return true
+            }
+            state.pen.text = "${text[0..offset+sel.start()]}\n${text[offset+sel.end()..text.len()]}"
+            fit_label_height(mut state)
+            row += 1
+            caret = 0
+        }
+        .Backspace => {
+            if !sel.empty() || sel.caret != 0 || row == 0 { return false }
+            state.pen.text = "${text[0..pos-1]}${text[pos..text.len()]}"
+            row -= 1
+            caret = lines[row].len()
+        }
+        .Delete => {
+            if !sel.empty() || sel.caret != lines[row].len() || row+1 >= lines.len() { return false }
+            state.pen.text = "${text[0..pos]}${text[pos+1..text.len()]}"
+        }
+        .Up => { if row == 0 { return false }; row -= 1 }
+        .Down => { if row+1 >= lines.len() { return false }; row += 1 }
+        _ => return false
+    }
+    state.label_row = row
+    if !(key is .Up | .Down) {
+        // Publish the new field before routing any further typing in the same poll.
+        state.status = ""
+        scene.invalidate()
+        let frame = scene.step_host_with(state, mut window, draw)
+        let _ = window.present(mut scene, frame, false)
+    }
+    if row >= scene.slab.v.fields.len() { return true }
+    let id = scene.slab.v.fields[row].id
+    scene.input_with(mut state, .Focus { id }, draw, enqueue)
+    let selection = ui.FieldSelection { anchor: caret, caret }
+    let _ = scene.edit_field_with(mut state, id, ui.FieldChange { operation: .Select, selection }, draw, enqueue)
+    true
+}
+
+// Grow upwards at the lower image edge, so committing doesn't clip the new line.
+fn fit_label_height(mut state: Editor) {
+    let .Some(photo) = state.photo else { return }
+    if state.pen.plane != current_plane(state) { return }
+    let frame = visible_frame(state, photo)
+    let end = mark_end(state.pen, ui.Size { w: frame.w.to_f32(), h: frame.h.to_f32() })
+    if end.y <= 1.0 { return }
+    state.pen.a.y = ui.clamp01(state.pen.a.y - (end.y - 1.0))
+    state.pen.b = state.pen.a
+}
+
+fn move_label(mut state: Editor, ev: ui.DragEvent, frame: ui.Size, block: ui.Size) {
+    if ev.kind is .Start { state.label_start = state.pen.a; return }
+    let plane = project(state.pen.plane, current_plane(state), frame.w, frame.h)
+    let start = plane.at(state.label_start.x, state.label_start.y)
+    let at = plane.local(Point {
+        x: std.f32.clamp(start.x + ev.dx, 0.0, std.f32.max(0.0, frame.w - block.w)),
+        y: std.f32.clamp(start.y + ev.dy, 0.0, std.f32.max(0.0, frame.h - block.h)),
+    })
+    state.pen.a = if ev.kind is .Cancel { state.label_start } else { Point { x: ui.clamp01(at.x), y: ui.clamp01(at.y) } }
+    state.pen.b = state.pen.a
+}
+
+fn label_anchor(p: Point, rect: ui.Rect, weight: f32) -> Point {
+    let em = weight * std.f32.min(rect.w, rect.h) / 100.0
+    Point {
+        x: std.f32.min(p.x, ui.clamp01(1.0 - std.f32.max(LABEL_MIN_W, em) / rect.w)),
+        y: std.f32.min(p.y, ui.clamp01(1.0 - em * LABEL_PITCH / rect.h)),
+    }
+}
+
+fn inline_label(mut v: ui.View<Action>, state: Editor, size: ui.Size) {
+    let mark = state.pen
+    let plane = project(mark.plane, current_plane(state), size.w, size.h)
+    let p = plane.at(mark.a.x, mark.a.y)
+    let dim = plane.size()
+    let em = std.f32.clamp(mark.weight * std.f32.min(dim.w, dim.h) / 100.0, 12.0, 160.0)
+    let face = if mark.face <= 2 { mark.face.to_u8() } else { 0u8 }
+    let font = ui.Font.sized(em, ui.FACE_USER + face)
+    let pad = em * 0.18
+    let lines = mark.text.split("\n")
+    let pitch = em * LABEL_PITCH
+    let height = pitch * lines.len().to_f32()
+    let left = std.f32.clamp(p.x, 0.0, std.f32.max(0.0, size.w - LABEL_MIN_W))
+    let top = std.f32.clamp(p.y, 0.0, std.f32.max(0.0, size.h - height))
+    let width = LABEL_MIN_W
+    for line in lines { width = std.f32.max(width, v.measure_text(line, font) + 2.0 * pad + 5.0) }
+    width = std.f32.min(size.w - left, width)
+    let block = ui.Size { w: width, h: height }
+    let plate = ink_color(label_background(mark.ink)).with_alpha(if mark.plate { 0.88 } else { 0.0 })
+    let outline = v.style(ui.Style { bg: .Some(plate), border: .Some(LEMON), border_w: 1.0, radius: 3.0 })
+    let style = v.style(ui.Style { font, pad: ui.Insets.xy(pad, 0.0), color: .Some(ink_color(mark.ink)), bg: .Some(ui.Color.clear()) })
+    v.col("caption", ui.Box { pad: ui.Insets { left, top } }) { mut v =>
+        v.col("lines", ui.Box.fixed(width, height).with_style(outline)) { mut v =>
+            let spec = ui.FieldSpec { w: .Fixed { pt: width }, h: .Fixed { pt: pitch }, style }
+            for i in 0..lines.len() {
+                v.field("line-$i", "", lines[i], spec, |move text| {
+                    let updated = lines.clone()
+                    updated[i] = move text
+                    Action.Label(std.text.join(updated, "\n"))
+                })
+            }
+        }
+    }
+    label_grip(mut v, size, block, left, top)
+}
+
+priv fn label_grip(mut v: ui.View<Action>, size: ui.Size, block: ui.Size, left: f32, top: f32) {
+    let grip_y = if top >= 30.0 { top - 30.0 } else { top + block.h + 4.0 }
+    v.col("handle", ui.Box { pad: ui.Insets { left, top: grip_y } }) { mut v =>
+        let hot = v.is_hovered(v.scope_id().child("move"))
+        let grip = v.style(ui.Style { bg: .Some(if hot { LEMON } else { PIT }), radius: 7.0, border: .Some(LEMON), border_w: 1.0 })
+        v.col("move", ui.Box.fixed(26.0, 26.0).with_style(grip)) { mut v =>
+            v.on_drag(|ev: ui.DragEvent| -> Option<Action> { .Some(.MoveLabel(ev, size, block)) })
+            v.col("inset", ui.Box { pad: ui.Insets.all(4.0) }) { mut v =>
+                glyph(mut v, "arrows", .Move, 18.0, if hot { PIT } else { LEMON })
+            }
+        }
+    }
+}
+
+test "inline text and style commit together, cancel restores the original" {
+    let s = Editor { tab: .Markup }
+    let down = ui.DragEvent { kind: .Start, rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 },
+        start_x: 100.0, start_y: 100.0, x: 100.0, y: 100.0, dx: 0.0, dy: 0.0 }
+    let up = ui.DragEvent { kind: .End, ..down }
+    let _ = change_mark(mut s, .Draw(down))
+    assert s.editing_text && s.pen.text.is_empty()
+    let _ = change_mark(mut s, .FinishText)
+    assert s.doc.undo.is_empty() && s.doc.layers.is_empty()
+
+    for action in [Action.Draw(down), .Label("Grü"), .Label("Grüße"), .Backplate, .FinishText] {
+        let _ = change_mark(mut s, action)
+    }
+    assert s.doc.undo.len() == 1 && s.doc.layers.len() == 1
+    let original = s.pen.clone()
+    assert original.text == "Grüße" && original.plate
+
+    for action in [Action.Draw(down), .Draw(up), .Label("Neu"), .Backplate] {
+        let _ = change_mark(mut s, action)
+    }
+    assert s.editing_text && s.pen.text == "Neu"
+    deselect_mark(mut s)
+    assert !s.editing_text && s.pen == original && s.doc.undo.len() == 1
+
+    for action in [Action.Draw(down), .Draw(up), .Label(""), .FinishText] {
+        let _ = change_mark(mut s, action)
+    }
+    assert marks_for(s.doc, s.doc.edits.markup).is_empty()
+    edit(mut s, .Undo, std.perf.now_ns())
+    assert marks_for(s.doc, s.doc.edits.markup)[0] == original
+}

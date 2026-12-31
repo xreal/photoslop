@@ -1,0 +1,348 @@
+namespace photoslop
+
+@derive(Copy, Eq, std.Json)
+enum Shape { Pencil, Text, Line, Arrow, Box, Oval, Highlight, Move }
+
+@derive(Copy, Eq, std.Json)
+struct Fill {
+    enabled: bool = false,
+    color: Option<u32> = .None,
+    opacity: f32 = 35.0,
+}
+
+@derive(std.Json, Eq)
+struct Mark {
+    plane: Plane = Plane {},
+    kind: Shape = .Text,
+    a: Point = Point { x: 0.0, y: 0.0 },
+    b: Point = Point { x: 0.0, y: 0.0 },
+    points: Vec<Point> = [],
+    text: str = "",
+    face: u32 = 0,
+    weight: f32 = 5.0,
+    ink: u32 = 0xff5148,
+    plate: bool = false,
+    fill: Fill = Fill {},
+}
+
+// Edits keeps a compact index, including on the undo and redo stacks.
+fn marks_for(doc: Document, version: u64) -> Vec<Mark> {
+    if version == 0 || version > doc.layers.len() { return [] }
+    doc.layers[version - 1].clone()
+}
+
+fn hit_mark(marks: [Mark], at: Point, rect: ui.Rect, current: Plane) -> Option<u64> {
+    let i = marks.len()
+    while i > 0 {
+        i -= 1
+        let m = marks[i]
+        let plane = project(m.plane,current,rect.w,rect.h)
+        let size = plane.size()
+        let p = plane.local(Point { x: at.x*rect.w, y: at.y*rect.h })
+        let end = mark_end(m,size)
+        let dx = p.x - std.f32.clamp(p.x, std.f32.min(m.a.x,end.x), std.f32.max(m.a.x,end.x))
+        let dy = p.y - std.f32.clamp(p.y, std.f32.min(m.a.y,end.y), std.f32.max(m.a.y,end.y))
+        let reach = if m.kind == .Pencil { 6.0 + stroke_radius(m, size) } else { 6.0f32 }
+        if std.f32.abs(dx * size.w) > reach || std.f32.abs(dy * size.h) > reach { continue }
+        if m.kind == .Pencil {
+            if hits_pencil(m, plane, Point { x: at.x * rect.w, y: at.y * rect.h }, reach) { return .Some(i) }
+            continue
+        }
+        if m.kind is .Line | .Arrow {
+            let axis = Point { x: (end.x-m.a.x)*size.w, y: (end.y-m.a.y)*size.h }
+            let d = Point { x: (p.x-m.a.x)*size.w, y: (p.y-m.a.y)*size.h }
+            if std.f32.abs(d.cross(axis)) > 8.0*axis.length() { continue }
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+fn deselect_mark(mut state: Editor) {
+    if state.editing_text {
+        if state.active.is_some() { state.pen = state.origin.clone() }
+        else { state.pen.text = "" }
+        state.status = ""
+    }
+    state.editing_text = false
+    state.active = .None
+    state.dragging_mark = false
+    state.sketch.clear()
+}
+
+fn change_mark(mut state: Editor, action: Action) -> bool {
+    if action is .Shape(kind) {
+        deselect_mark(mut state)
+        state.moving_marks = kind == .Move
+        if !state.moving_marks {
+            state.pen.kind = kind
+            state.pen.points.clear()
+        }
+        state.status = ""
+        return false
+    }
+    let e = state.doc.edits
+    let now = std.perf.now_ns()
+    let merge = false
+    let adding = false
+    let removing = action is .RemoveMark
+    match action {
+        .Label(text) => {
+            if !state.editing_text { return false }
+            if text.len() > LABEL_MAX_BYTES { state.status = "Beschriftung zu lang."; return false }
+            state.pen.text = text.clone()
+            state.status = ""
+            return false
+        }
+        .FinishText => {
+            if !state.editing_text { return false }
+            state.editing_text = false
+            state.status = ""
+            adding = state.active.is_none()
+            if state.pen.text.trim().is_empty() {
+                if adding { return false }
+                removing = true
+            }
+        }
+        .Weight(value) => {
+            state.pen.weight = value
+            if state.editing_text { fit_label_height(mut state) }
+            merge = state.last_action is .Weight(_) && now - state.last_change < 400_000_000
+        }
+        .Face(face) => state.pen.face = face
+        .Ink(ink) => state.pen.ink = ink
+        .ToggleFill => {
+            if state.pen.fill.color.is_none() { state.pen.fill.color = .Some(state.pen.ink) }
+            state.pen.fill.enabled = !state.pen.fill.enabled
+        }
+        .FillColor(color) => state.pen.fill.color = .Some(color)
+        .FillOpacity(value) => {
+            state.pen.fill.opacity = value
+            merge = state.last_action is .FillOpacity(_) && now - state.last_change < 400_000_000
+        }
+        .Backplate => state.pen.plate = !state.pen.plate
+        .RemoveMark => state.editing_text = false
+        .Draw(ev) => {
+            if ev.rect.w <= 0.0 || ev.rect.h <= 0.0 { return false }
+            let current = current_plane(state)
+            if state.pen.kind == .Pencil && !state.moving_marks && (ev.kind is .Start || !state.dragging_mark) {
+                if !trace_pencil(mut state, ev) { return false }
+                state.pen.plane = current
+                adding = true
+            } else if ev.kind is .Start {
+                let p = Point { x: ev.ratio_x(), y: ev.ratio_y() }
+                let marks = marks_for(state.doc, e.markup)
+                let hit = hit_mark(marks, p, ev.rect, current)
+                state.edit_on_click = (!state.moving_marks && state.pen.kind == .Text) || hit == state.active
+                state.active = hit
+                state.dragging_mark = state.active.is_some()
+                state.last_action = action.clone()
+                if state.active is .Some(i) {
+                    state.pen = marks[i].clone()
+                    state.origin = state.pen.clone()
+                    return false
+                }
+                if state.moving_marks || state.pen.kind != .Text { return false }
+                state.pen.plane = current
+                state.pen.text = ""
+                state.pen.a = label_anchor(p, ev.rect, state.pen.weight)
+                state.pen.b = state.pen.a
+                state.label_row = 0
+                state.editing_text = true
+                return false
+            } else {
+                if ev.kind is .Cancel { state.last_action = action.clone(); return false }
+                if state.dragging_mark {
+                    if state.pen.kind == .Text && state.edit_on_click {
+                        if ev.dx*ev.dx + ev.dy*ev.dy < 9.0 {
+                            if ev.kind != .End { return false }
+                            state.dragging_mark = false
+                            state.label_row = 0
+                            state.editing_text = true
+                            return true
+                        }
+                        state.edit_on_click = false
+                    }
+                    let plane = project(state.origin.plane,current,ev.rect.w,ev.rect.h)
+                    let delta = plane.local(Point { x: plane.origin.x+ev.dx, y: plane.origin.y+ev.dy })
+                    let a = state.origin.a
+                    let b = state.origin.b
+                    let dx = std.f32.clamp(delta.x, -std.f32.min(a.x,b.x), 1.0 - std.f32.max(a.x,b.x))
+                    let dy = std.f32.clamp(delta.y, -std.f32.min(a.y,b.y), 1.0 - std.f32.max(a.y,b.y))
+                    state.pen.a = Point { x: a.x + dx, y: a.y + dy }
+                    state.pen.b = Point { x: b.x + dx, y: b.y + dy }
+                    for i in 0..state.origin.points.len() {
+                        let p = state.origin.points[i]
+                        state.pen.points[i] = Point { x: ui.clamp01(p.x + dx), y: ui.clamp01(p.y + dy) }
+                    }
+                } else {
+                    if state.moving_marks || state.pen.kind == .Text { return false }
+                    if state.active.is_none() {
+                        if ev.dx*ev.dx + ev.dy*ev.dy < 16.0 { return false }
+                        state.pen.plane = current
+                        state.pen.a = Point { x: ui.clamp01((ev.start_x-ev.rect.x)/ev.rect.w), y: ui.clamp01((ev.start_y-ev.rect.y)/ev.rect.h) }
+                        adding = true
+                    }
+                    let constrained = state.shift && state.pen.kind is .Box | .Oval
+                    state.pen.b = shape_corner(ev, constrained)
+                }
+                merge = !adding && state.last_action is .Draw(previous) && previous.kind is .Move
+                // Shift can change without another pointer event, even when the
+                // last movement left a constrained shape visually unchanged.
+                if !state.dragging_mark || ev.kind is .End { state.last_action = action.clone() }
+            }
+        }
+        _ => return false
+    }
+    // Keep text and style in the pen until the entire edit is confirmed.
+    if state.editing_text { return false }
+    let marks = marks_for(state.doc, e.markup)
+    if adding { state.active = .Some(marks.len()) }
+    let .Some(index) = state.active else { return false }
+    if adding { marks.push(state.pen.clone()) }
+    else if index >= marks.len() { return false }
+    else if removing {
+        if (try marks.remove(index)).is_err() { return false }
+        state.active = .None
+    } else {
+        if state.pen == marks[index] { return false }
+        marks[index] = state.pen.clone()
+    }
+    if merge && e.markup != state.doc.saved.markup && e.markup > 0 && e.markup == state.doc.layers.len() && state.doc.redo.is_empty() {
+        state.doc.layers[e.markup - 1] = move marks
+    } else {
+        state.doc.undo.push(e)
+        state.doc.redo.clear()
+        state.doc.layers.push(move marks)
+        state.doc.edits.markup = state.doc.layers.len()
+    }
+    state.last_action = action.clone()
+    state.last_change = now
+    state.status = ""
+    invalidate_export(mut state, now + 250_000_000)
+    true
+}
+
+fn markup_tools(mut v: ui.View<Action>, state: Editor) {
+    let pen = state.pen
+    let kind = if state.moving_marks { Shape.Move } else { pen.kind }
+    mark_palette(mut v, state, kind)
+    if kind == .Move && state.active.is_none() { return }
+    if pen.kind == .Text {
+        section(mut v, "Schrift") { mut v =>
+            well(mut v, "faces") { mut v =>
+                v.row("items", ui.Box { gap: 3.0 }) { mut v =>
+                    let third = (TOOL_W - 12.0) / 3.0
+                    text_key(mut v, "Sans", 12.0, third, pen.face == 0, true, .Face(0))
+                    text_key(mut v, "Serif", 12.0, third, pen.face == 1, true, .Face(1))
+                    text_key(mut v, "Mono", 12.0, third, pen.face == 2, true, .Face(2))
+                }
+            }
+            switch_row(mut v, "plate", "Hintergrund", .Layers, pen.plate, .Backplate)
+        }
+    }
+    let closed = pen.kind is .Box | .Oval
+    section(mut v, if closed { "Kontur" } else { "Stil" }) { mut v =>
+        swatches(mut v, "stroke", pen.ink, |color| { Action.Ink(color) })
+        let size = Dial { label: if pen.kind == .Text { "Größe" } else { "Stärke" }, value: pen.weight, shown: decimal(pen.weight,1),
+            min: 1.0, max: 20.0, step: 0.5, rest: 5.0, resets: true }
+        dial_row(mut v, "weight", size, |x| { Action.Weight(x) })
+    }
+    if closed {
+        divider(mut v, "separator", .Fill, .Fixed { pt: 1.0 })
+        v.col("fill", ui.Box { gap: 8.0 }) { mut v =>
+            switch_row(mut v, "enabled", "Füllung", .Layers, pen.fill.enabled, .ToggleFill)
+            if pen.fill.enabled {
+                swatches(mut v, "colors", pen.fill.color ?? pen.ink, |color| { Action.FillColor(color) })
+                let opacity = share("Deckkraft", pen.fill.opacity, 1.0, 1.0)
+                dial_row(mut v, "opacity", opacity, |value| { Action.FillOpacity(value) })
+            }
+        }
+    }
+    if state.active.is_some() {
+        let shortcut = if state.editing_text { "" } else { symbol("⌫", "Entf") }
+        push_button(mut v, "remove", "Element löschen", "", shortcut, .Fill, 30.0, .Bare, true, .RemoveMark)
+    }
+}
+
+fn ink_color(color: u32) -> ui.Color {
+    ui.Color.srgb((color >> 16).to_u8(), ((color >> 8) & 255).to_u8(), (color & 255).to_u8(), 1.0)
+}
+
+fn swatches(mut v: ui.View<Action>, key: str, current: u32, send: |u32| -> Action) {
+    v.row(key, ui.Box { justify: .SpaceBetween }) { mut v =>
+        let colors = [0xff5148u32, 0xffca36, 0x94eb70, 0x42aeff, 0xcd85ff, 0xffffff, 0x101010]
+        let labels = ["Rot", "Gelb", "Grün", "Blau", "Violett", "Weiß", "Schwarz"]
+        for i in 0..7 {
+            let color = colors[i]
+            let chosen = color == current
+            let rim = if chosen { INK } else { LIFTED }
+            let paint = ink_color(color)
+            let style = ui.Style { border: .Some(rim), border_w: if chosen { 2.0 } else { 1.0 }, radius: 13.0 }
+            target(mut v, "ink-$color", labels[i], .Fixed { pt: 26.0 }, 26.0, style, selected(chosen), true, send(color)) { mut v, _hot =>
+                v.col("swatch", ui.Box { pad: ui.Insets.all(4.0) }) { mut v =>
+                    v.rect("ink", ui.Box.fixed(18.0, 18.0).with_style(v.style(ui.Style { bg: .Some(paint), radius: 9.0 })))
+                }
+            }
+        }
+    }
+}
+
+test "moving a label does not mutate the undo version" {
+    let s = Editor {}
+    let ev = ui.DragEvent { kind: .Start, rect: ui.Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 },
+        start_x: 50.0, start_y: 50.0, x: 50.0, y: 50.0, dx: 0.0, dy: 0.0 }
+    let _ = change_mark(mut s,.Draw(ev))
+    let _ = change_mark(mut s,.Label("Hallo"))
+    assert change_mark(mut s,.FinishText)
+    let _ = change_mark(mut s,.Shape(.Move))
+    let _ = change_mark(mut s,.Draw(ev))
+    ev.kind = .Move
+    ev.dx = 50.0
+    assert change_mark(mut s,.Draw(ev))
+    let moved = marks_for(s.doc,s.doc.edits.markup)
+    assert moved[0].a.x == 0.5
+    edit(mut s,.Undo,std.perf.now_ns())
+    let original = marks_for(s.doc,s.doc.edits.markup)
+    assert original[0].a.x == 0.25 && original[0].text == "Hallo"
+}
+
+test "Shift toggles equal pixel sides mid-drag and clips both sides at the photo edge" {
+    for kind in [Shape.Box, Shape.Oval] {
+        let s = Editor { tab: .Markup }
+        let _ = change_mark(mut s, .Shape(kind))
+        let ev = ui.DragEvent { kind: .Start, rect: ui.Rect { x: 10.0, y: 20.0, w: 400.0, h: 200.0 },
+            start_x: 310.0, start_y: 170.0, x: 310.0, y: 170.0, dx: 0.0, dy: 0.0 }
+        let _ = change_mark(mut s, .Draw(ev))
+        ev.kind = .Move
+        ev.x = 210.0
+        ev.y = 145.0
+        ev.dx = -100.0
+        ev.dy = -25.0
+        assert change_mark(mut s, .Draw(ev))
+        assert s.pen.b == Point { x: 0.5, y: 0.625 }
+        let events: Vec<ui.engine.HostEvent> = [ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 2, a: 0, b: 0, t_ns: 0 }]
+        assert track_keys(mut s, events)
+        assert s.actions.len() == 1
+        let .Some(draw) = s.actions.try_pop() else { assert false; return }
+        assert change_mark(mut s, draw)
+        assert s.pen.b == Point { x: 0.5, y: 0.25 }
+        ev.y = 120.0
+        ev.dy = -50.0
+        assert !change_mark(mut s, .Draw(ev))
+        events[0].mods = 0
+        assert track_keys(mut s, events)
+        let .Some(free) = s.actions.try_pop() else { assert false; return }
+        assert change_mark(mut s, free)
+        assert s.pen.b == Point { x: 0.5, y: 0.5 }
+        s.shift = true
+        ev.kind = .End
+        ev.x = 510.0
+        ev.y = 220.0
+        ev.dx = 200.0
+        ev.dy = 50.0
+        assert change_mark(mut s, .Draw(ev))
+        assert s.pen.b == Point { x: 0.875, y: 1.0 }
+        assert s.doc.undo.len() == 1
+    }
+}

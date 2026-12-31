@@ -1,0 +1,196 @@
+namespace photoslop
+
+fn render_artwork(src: image.Image, e: Edits, strokes: [Stroke], marks: [Mark]) -> image.Image needs { Codec } fails { image.Error } {
+    let frame = render_photo(src,e,strokes)?
+    if !marks.is_empty() { draw_marks(mut frame,marks,canvas_plane(src.w,src.h,e)) }
+    move frame
+}
+
+fn stroke_radius(mark: Mark, size: ui.Size) -> f32 {
+    std.f32.max(0.65, std.f32.min(size.w, size.h) * mark.weight * 0.0006)
+}
+
+fn draw_marks(mut frame: image.Image, marks: [Mark], current: Plane) needs { Codec } {
+    let w = std.f32.max(1.0,frame.w.to_f32()-1.0)
+    let h = std.f32.max(1.0,frame.h.to_f32()-1.0)
+    for mark in marks {
+        let plane = project(mark.plane,current,w,h)
+        let size = plane.size()
+        let r = stroke_radius(mark, size)
+        if mark.kind == .Pencil {
+            draw_pencil(mut frame, mark, plane, r)
+            continue
+        }
+        let dx = (mark.b.x-mark.a.x)*size.w
+        let dy = (mark.b.y-mark.a.y)*size.h
+        let length = std.f32.sqrt(dx*dx + dy*dy)
+        let head = if mark.kind == .Arrow { std.f32.min(length * 0.45, r * 9.0) } else { 0.0f32 }
+        let pad = head + r + 1.0
+        let label = LabelMask {}
+        let end = mark.b
+        if mark.kind == .Text {
+            if mark.text.is_empty() { continue }
+            let scale = std.f32.min(size.w,size.h) * mark.weight / 100.0
+            label = label_mask(mark,std.f32.clamp(scale,1.0,1024.0))
+            end = Point { x: mark.a.x + label.width.to_f32()*label.scale/size.w, y: mark.a.y + label.rows.to_f32()*label.scale/size.h }
+        }
+        let (left,top,right,bottom) = (w,h,0.0f32,0.0f32)
+        for u in [mark.a.x,end.x] {
+            for v in [mark.a.y,end.y] {
+                let p = plane.at(u,v)
+                left = std.f32.min(left,p.x-pad)
+                top = std.f32.min(top,p.y-pad)
+                right = std.f32.max(right,p.x+pad+1.0)
+                bottom = std.f32.max(bottom,p.y+pad+1.0)
+            }
+        }
+        let fill = mark.fill.color ?? mark.ink
+        let opacity = mark.fill.opacity / 100.0
+        let rx = std.f32.max(0.5, std.f32.abs(dx)*0.5)
+        let ry = std.f32.max(0.5, std.f32.abs(dy)*0.5)
+        for y in std.f32.max(0.0,top).to_u64()..std.f32.min(frame.h.to_f32(),bottom).to_u64() {
+            for x in std.f32.max(0.0,left).to_u64()..std.f32.min(frame.w.to_f32(),right).to_u64() {
+                let p = plane.local(Point { x: x.to_f32(), y: y.to_f32() })
+                let px = (p.x-mark.a.x)*size.w
+                let py = (p.y-mark.a.y)*size.h
+                if mark.kind == .Text {
+                    let col = std.f32.round(px / label.scale)
+                    let row = std.f32.round(py / label.scale)
+                    if col < 0.0 || row < 0.0 || col >= label.width.to_f32() || row >= label.rows.to_f32() { continue }
+                    if mark.plate { composite(mut frame,x,y,label_background(mark.ink),0.88) }
+                    let coverage = label.mask[row.to_u64()*label.stride+col.to_u64()]
+                    if coverage > 0 { composite(mut frame,x,y,mark.ink,coverage.to_f32()/255.0) }
+                    continue
+                }
+                let u = std.f32.abs(px-dx*0.5)
+                let v = std.f32.abs(py-dy*0.5)
+                let distance = 0.0f32
+                if mark.kind == .Highlight {
+                    if u <= rx && v <= ry { composite(mut frame, x,y,mark.ink,0.44) }
+                    continue
+                } else if mark.kind == .Box {
+                    distance = std.f32.max(u - rx, v - ry)
+                } else if mark.kind == .Oval {
+                    let nx = u/rx
+                    let ny = v/ry
+                    let gradient = std.f32.sqrt(nx*nx/(rx*rx) + ny*ny/(ry*ry))
+                    distance = (nx*nx + ny*ny - 1.0) / std.f32.max(0.0000001, 2.0*gradient)
+                } else {
+                    let along = (px*dx+py*dy) / std.f32.max(0.001,length)
+                    let side = std.f32.abs(px*dy-py*dx) / std.f32.max(0.001,length)
+                    if head > 0.0 && along >= length-head {
+                        distance = std.f32.max((side-(length-along)*0.5)*0.9, along-length) + r
+                    } else {
+                        let over = along-std.f32.clamp(along,0.0,length)
+                        distance = if length == 0.0 { std.f32.sqrt(px*px+py*py) } else { std.f32.sqrt(over*over+side*side) }
+                    }
+                }
+                // Only closed shapes have a signed distance: negative inside the contour.
+                if mark.kind is .Box | .Oval {
+                    if mark.fill.enabled && distance < 0.0 { composite(mut frame, x, y, fill, opacity) }
+                    distance = std.f32.abs(distance)
+                }
+                let alpha = ui.clamp01(r+0.5-distance)
+                if alpha > 0.0 { composite(mut frame,x,y,mark.ink,alpha) }
+            }
+        }
+    }
+}
+
+fn composite(mut frame: image.Image, x: u64, y: u64, ink: u32, alpha: f32) {
+    let i = (y*frame.w.to_u64()+x)*4
+    let base = (1.0-alpha)*frame.pixels[i+3].to_f32()/255.0
+    let out = base+alpha
+    let rgb = [(ink >> 16) & 255, (ink >> 8) & 255, ink & 255]
+    for c in 0..3 {
+        frame.pixels[i+c] = channel((rgb[c].to_f32()*alpha + frame.pixels[i+c].to_f32()*base) / out)
+    }
+    frame.pixels[i+3] = channel(255.0*out)
+}
+
+fn label_background(ink: u32) -> u32 {
+    if ink == 0x101010 { 0xffffffu32 } else { 0x101010u32 }
+}
+
+struct LabelMask {
+    scale: f32 = 1.0,
+    width: u64 = 0,
+    rows: u64 = 0,
+    stride: u64 = 0,
+    mask: Vec<u8> = [],
+}
+
+fn label_mask(mark: Mark, size: f32) -> LabelMask needs { Codec } {
+    let lines = mark.text.split("\n")
+    let longest = 0u64
+    for line in lines { longest = std.num.max(longest, line.len()) }
+    // Bound the temporary mask even for large fonts and many manual breaks.
+    let scale = 1.0f32
+    let stride = 0u64
+    let pitch = 0u64
+    loop {
+        let em = size / scale
+        let width = std.num.min(16384u64, (em * (longest.to_f32()*1.5 + 1.0)).to_u64() + 1)
+        stride = (width + 3) / 4 * 4
+        pitch = (em * LABEL_PITCH).to_u64() + 1
+        if stride * pitch * lines.len() <= 32 * 1024 * 1024 { break }
+        scale *= 2.0
+    }
+    let rows = pitch * lines.len()
+    let mask = Vec.filled<u8>(stride * rows, 0)
+    let width = 0u64
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        let start = i * pitch * stride
+        let line = mask.items.slice_mut(start, start + pitch * stride)
+        let length = Codec.label(std.bytes.of_str(lines[i]), mark.face, size / scale, stride.to_u32(), mut line)
+        width = std.num.max(width, length.to_u64())
+    }
+    LabelMask { width: std.num.min(width, stride), scale, stride, rows, mask: move mask }
+}
+
+test "the export mask spans the longest line and preserves blank lines" {
+    provide { Codec } {
+        let mark = Mark { text: "A\n\nGrüße" }
+        let block = label_mask(mark, 20.0)
+        let line = label_mask(Mark { text: "Grüße" }, 20.0)
+        assert block.rows == 3 * line.rows && block.width == line.width
+        let span = block.stride * line.rows
+        assert block.mask.slice(0, span).contains(255)
+        assert !block.mask.slice(span, 2 * span).contains(255)
+        assert block.mask.slice(2 * span, 3 * span).contains(255)
+    }
+}
+
+test "text and shape rasterize on transparent RGBA in export coordinates" {
+    provide { Codec } {
+        let frame = image.Image { w: 240, h: 120, pixels: Vec.filled<u8>(240*120*4,0) }
+        draw_marks(mut frame,[Mark { text: "Grüße", weight: 16.0 }],Plane {})
+        assert frame.pixels.contains(255)
+        draw_marks(mut frame,[Mark { kind: .Box, ink: 0x42aeff, a: Point { x: 0.5,y: 0.5 }, b: Point { x: 1.0,y: 1.0 } }],Plane {})
+        assert frame.pixels.slice(115196,115200) == [66u8,174,255,255]
+    }
+}
+
+test "shape fill respects the outline, ellipse boundary and PNG alpha when dragged backwards" {
+    provide { Codec } {
+        let blank = image.Image { w: 101, h: 101, pixels: Vec.filled<u8>(101 * 101 * 4, 0) }
+        let mark = Mark { kind: .Oval, ink: 0xff5148, weight: 20.0,
+            a: Point { x: 0.9, y: 0.9 }, b: Point { x: 0.1, y: 0.1 } }
+        let center: u64 = (50 * 101 + 50) * 4
+        let edge: u64 = (10 * 101 + 50) * 4
+        let corner: u64 = (15 * 101 + 15) * 4
+        let outline = render_artwork(blank, Edits {}, [], [mark.clone()])?
+        assert outline.pixels[center + 3] == 0
+        mark.fill = Fill { enabled: true, color: .Some(0x42aeff), opacity: 50.0 }
+        let oval = render_artwork(blank, Edits {}, [], [mark.clone()])?
+        let png = image.decode(image.png_encode(oval)?, image.Caps.default())?
+        assert png.pixels.slice(center, center + 4) == [66u8, 174, 255, 128]
+        assert png.pixels.slice(edge, edge + 4) == [255u8, 81, 72, 255]
+        assert png.pixels[corner + 3] == 0
+        mark.kind = .Box
+        mark.fill.opacity = 100.0
+        let box = render_artwork(blank, Edits {}, [], [move mark])?
+        assert box.pixels.slice(corner, corner + 4) == [66u8, 174, 255, 255]
+    }
+}

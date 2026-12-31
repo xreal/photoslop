@@ -1,0 +1,111 @@
+namespace photoslop
+
+// Keep the live stroke off the photo texture. Only mouse-up renders the
+// image and creates a history entry, regardless of the number of samples.
+fn trace_pencil(mut state: Editor, ev: ui.DragEvent) -> bool {
+    if ev.kind is .Cancel { state.sketch.clear(); return false }
+    let p = Point { x: ev.ratio_x(), y: ev.ratio_y() }
+    if ev.kind is .Start {
+        deselect_mark(mut state)
+        state.sketch.push(p)
+        return false
+    }
+    let count = state.sketch.len()
+    if count == 0 { return false }
+    if state.sketch[count - 1] != p { state.sketch.push(p) }
+    if ev.kind != .End { return false }
+    let (a, b) = (p, p)
+    for point in state.sketch {
+        a.x = std.f32.min(a.x, point.x)
+        a.y = std.f32.min(a.y, point.y)
+        b.x = std.f32.max(b.x, point.x)
+        b.y = std.f32.max(b.y, point.y)
+    }
+    state.pen.a = a
+    state.pen.b = b
+    state.pen.points = std.mem.take(mut state.sketch)
+    true
+}
+
+fn pencil_overlay(mut v: ui.View<Action>, state: Editor, size: ui.Size) {
+    let stroke = ui.canvas.StrokeStyle { width: 2.0 * stroke_radius(state.pen, size), ink: ink_color(state.pen.ink) }
+    v.canvas("sketch", size) { mut c, _t =>
+        let a = ui.canvas.Pt.new(state.sketch[0].x * size.w, state.sketch[0].y * size.h)
+        for p in state.sketch {
+            let b = ui.canvas.Pt.new(p.x * size.w, p.y * size.h)
+            c.line(a, b, stroke)
+            a = b
+        }
+    }
+}
+
+fn segment_distance(p: Point, a: Point, b: Point) -> f32 {
+    let axis = b.minus(a)
+    let d = p.minus(a)
+    let squared = axis.x * axis.x + axis.y * axis.y
+    if squared == 0.0 { return d.length() }
+    let t = ui.clamp01((d.x * axis.x + d.y * axis.y) / squared)
+    Point { x: d.x - t * axis.x, y: d.y - t * axis.y }.length()
+}
+
+fn hits_pencil(mark: Mark, plane: Plane, point: Point, reach: f32) -> bool {
+    if mark.points.is_empty() { return false }
+    let a = plane.at(mark.points[0].x, mark.points[0].y)
+    for p in mark.points {
+        let b = plane.at(p.x, p.y)
+        if segment_distance(point, a, b) <= reach { return true }
+        a = b
+    }
+    false
+}
+
+// Round-ended segments connect even sparse input samples. Rasterize only
+// each segment's neighborhood instead of checking every point for each pixel.
+fn draw_pencil(mut frame: image.Image, mark: Mark, plane: Plane, radius: f32) {
+    if mark.points.is_empty() { return }
+    let a = plane.at(mark.points[0].x, mark.points[0].y)
+    let pad = radius + 1.0
+    for p in mark.points {
+        let b = plane.at(p.x, p.y)
+        let left = std.f32.max(0.0, std.f32.min(a.x, b.x) - pad)
+        let top = std.f32.max(0.0, std.f32.min(a.y, b.y) - pad)
+        let right = std.f32.clamp(std.f32.max(a.x, b.x) + pad + 1.0, 0.0, frame.w.to_f32())
+        let bottom = std.f32.clamp(std.f32.max(a.y, b.y) + pad + 1.0, 0.0, frame.h.to_f32())
+        for y in top.to_u64()..bottom.to_u64() {
+            for x in left.to_u64()..right.to_u64() {
+                let distance = segment_distance(Point { x: x.to_f32(), y: y.to_f32() }, a, b)
+                let coverage = ui.clamp01(radius + 0.5 - distance)
+                if coverage > 0.0 { composite(mut frame, x, y, mark.ink, coverage) }
+            }
+        }
+        a = b
+    }
+}
+
+test "a pencil stroke joins samples, selects along the path and undoes in one step" {
+    let s = Editor {}
+    let _ = change_mark(mut s, .Shape(.Pencil))
+    let ev = ui.DragEvent { kind: .Start, rect: ui.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
+        start_x: 10.0, start_y: 10.0, x: 10.0, y: 10.0, dx: 0.0, dy: 0.0 }
+    assert !change_mark(mut s, .Draw(ev))
+    ev.kind = .Move
+    ev.x = 90.0
+    ev.dx = 80.0
+    assert !change_mark(mut s, .Draw(ev))
+    ev.kind = .End
+    ev.y = 90.0
+    ev.dy = 80.0
+    assert change_mark(mut s, .Draw(ev))
+    let marks = marks_for(s.doc, s.doc.edits.markup)
+    assert hit_mark(marks, Point { x: 0.5, y: 0.1 }, ev.rect, Plane {}) == .Some(0)
+    assert hit_mark(marks, Point { x: 0.5, y: 0.5 }, ev.rect, Plane {}).is_none()
+    provide { Codec } {
+        let frame = image.Image { w: 101, h: 101, pixels: Vec.filled<u8>(101 * 101 * 4, 0) }
+        draw_marks(mut frame, marks, Plane {})
+        assert frame.pixels[(10 * 101 + 50) * 4 + 3] == 255
+        assert frame.pixels[(50 * 101 + 90) * 4 + 3] == 255
+        assert frame.pixels[(50 * 101 + 50) * 4 + 3] == 0
+    }
+    edit(mut s, .Undo, std.perf.now_ns())
+    assert s.doc.edits.markup == 0
+}
