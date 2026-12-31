@@ -1,0 +1,309 @@
+namespace photoslop
+
+@derive(Copy, Eq, std.Json)
+enum Brush { Heal, Clone, Mosaic, Blur, Blackout }
+
+@derive(Copy, Eq, std.Json)
+struct Point { x: f32, y: f32 }
+
+// Source and first target are in the same normalized, visible frame.
+@derive(Copy)
+struct Stamp {
+    source: Point,
+    target: Option<Point> = .None,
+}
+
+fn Stamp.sample(stamp: Stamp, cursor: Point) -> Point {
+    let .Some(anchor) = stamp.target else { return stamp.source }
+    Point { x: stamp.source.x + (cursor.x - anchor.x), y: stamp.source.y + (cursor.y - anchor.y) }
+}
+
+fn stamp_marker(state: Editor) -> Option<Point> {
+    let .Some(stamp) = state.stamp else { return .None }
+    if stamp.target.is_none() { return .Some(stamp.source) }
+    let .Some(cursor) = state.cursor else { return .None }
+    let p = stamp.sample(cursor)
+    if p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 { return .None }
+    .Some(p)
+}
+
+@derive(std.Json)
+struct Stroke {
+    parent: u64,
+    brush: Brush,
+    radius: f32,
+    source: Point,
+    points: Vec<Point>,
+}
+
+fn brush_input(move ev: ui.InputEvent) -> ui.Reply<Action> {
+    let point = Point { x: ui.clamp01(ev.x / std.f32.max(ev.rect.w, 1.0)), y: ui.clamp01(ev.y / std.f32.max(ev.rect.h, 1.0)) }
+    match ev.kind {
+        .Down { button: .Left, .. } => if ev.mods.opt { .Send(.StampAt(point)) } else { .Send(.Paint(point)) }
+        .Move => .Send(.Hover(point))
+        .Up { .. } => .Send(.FinishPaint)
+        .Cancel | .Leave | .Blur => .Send(.LeavePhoto)
+        _ => .Pass
+    }
+}
+
+fn paint(mut state: Editor, p: Point, start: bool) {
+    let .Some(photo) = state.photo else { return }
+    let e = state.doc.edits
+    let (w, h) = (photo.original_w, photo.original_h)
+    let crop = framing(w, h, e)
+    let at = source_point(p, crop, e, w, h)
+    if start {
+        let source = at
+        if state.brush == .Clone {
+            let .Some(stamp) = state.stamp else {
+                state.stamp = .Some(Stamp { source: p })
+                state.status = "Quelle gesetzt · jetzt über das Ziel malen"
+                return
+            }
+            if stamp.target.is_none() {
+                state.stamp = .Some(Stamp { target: .Some(p), ..stamp })
+            }
+            source = source_point(stamp.sample(p), crop, e, w, h)
+        }
+        let radius = state.brush_size * std.num.min(crop.w, crop.h).to_f32() / (200.0 * std.num.min(w, h).to_f32())
+        if e.angle != 0.0 { radius *= tilt(original_frame(w, h, e.turns), e.angle).scale }
+        state.painting = true
+        state.doc.undo.push(e)
+        state.doc.redo.clear()
+        state.doc.strokes.push(Stroke { parent: e.paint, brush: state.brush, radius, source, points: [at] })
+        state.doc.edits.paint = state.doc.strokes.len()
+    } else {
+        if !state.painting || e.paint == 0 { return }
+        state.doc.strokes[e.paint - 1].points.push(at)
+    }
+    state.cursor = .Some(p)
+    state.status = ""
+    state.last_action = .Paint(p)
+    invalidate_export(mut state, std.perf.now_ns() + 300_000_000)
+}
+
+fn render_photo(src: image.Image, e: Edits, strokes: [Stroke]) -> image.Image needs { Codec } fails { image.Error } {
+    if e.paint == 0 { return render(src, e)? }
+    let order: Vec<u64> = []
+    let head = e.paint
+    while head > 0 {
+        order.push(head - 1)
+        head = strokes[head - 1].parent
+    }
+    let frame = src.clone()
+    while order.try_pop() is .Some(i) { apply_stroke(mut frame, strokes[i]) }
+    render(frame, e)?
+}
+
+fn pixel(v: f32, n: u32) -> f32 { v * (n - 1).to_f32() }
+
+fn apply_stroke(mut frame: image.Image, stroke: Stroke) {
+    let (w, h) = (frame.w, frame.h)
+    let radius = std.f32.max(1.0, stroke.radius * std.num.min(w, h).to_f32())
+    let (left, top, right, bottom) = (1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    for p in stroke.points {
+        left = std.f32.min(left, p.x)
+        right = std.f32.max(right, p.x)
+        top = std.f32.min(top, p.y)
+        bottom = std.f32.max(bottom, p.y)
+    }
+    let x = std.f32.max(0.0, pixel(left, w) - radius).to_u32()
+    let y = std.f32.max(0.0, pixel(top, h) - radius).to_u32()
+    let area = Frame {
+        x, y, w: std.num.min(w, (pixel(right, w) + radius + 2.0).to_u32()) - x,
+        h: std.num.min(h, (pixel(bottom, h) + radius + 2.0).to_u32()) - y,
+    }
+    let mask = Vec.filled<u8>((area.w * area.h).to_u64(), 0)
+    let start = stroke.points[0]
+    let ax = pixel(start.x, w) - x.to_f32()
+    let ay = pixel(start.y, h) - y.to_f32()
+    for p in stroke.points {
+        let bx = pixel(p.x, w) - x.to_f32()
+        let by = pixel(p.y, h) - y.to_f32()
+        let distance = std.f32.max(std.f32.abs(bx - ax), std.f32.abs(by - ay))
+        let count = (distance * 2.5 / radius).to_u64() + 1
+        for i in 1..count + 1 {
+            let t = i.to_f32() / count.to_f32()
+            dab(mut mask, area, ax + t * (bx - ax), ay + t * (by - ay), radius)
+        }
+        ax = bx
+        ay = by
+    }
+    if stroke.brush == .Blackout {
+        for i in 0..mask.len() {
+            if mask[i] == 0 { continue }
+            let at = ((y + i.to_u32() / area.w) * w + x + i.to_u32() % area.w).to_u64() * 4
+            for c in 0..3 { frame.pixels[at+c] = 0 }
+            frame.pixels[at+3] = 255
+        }
+        return
+    }
+    let colors = Vec.filled<u8>(mask.len() * 4, 0)
+    if stroke.brush == .Blur {
+        let span = std.num.max(1u64, (radius * 0.22).to_u64())
+        let tmp = Vec.filled<u8>(colors.len(), 0)
+        blur_rows(frame.pixels, w.to_u64(), (y*w+x).to_u64(), area.w.to_u64(), area.h.to_u64(), span, mut tmp)
+        blur_rows(tmp, area.h.to_u64(), 0, area.h.to_u64(), area.w.to_u64(), span, mut colors)
+    } else if stroke.brush == .Heal {
+        heal_axis(frame, area, mask, mut colors, false)
+        heal_axis(frame, area, mask, mut colors, true)
+    } else {
+        let dx = std.f32.round((stroke.source.x - start.x) * (w - 1).to_f32())
+        let dy = std.f32.round((stroke.source.y - start.y) * (h - 1).to_f32())
+        let block = std.num.max(2u32, (radius * 0.5).to_u32())
+        for i in 0..mask.len() {
+            if mask[i] == 0 { continue }
+            let sx = x + i.to_u32() % area.w
+            let sy = y + i.to_u32() / area.w
+            if stroke.brush == .Clone {
+                let px = sx.to_f32() + dx
+                let py = sy.to_f32() + dy
+                if px < 0.0 || py < 0.0 || px >= w.to_f32() || py >= h.to_f32() { mask[i] = 0; continue }
+                sx = px.to_u32()
+                sy = py.to_u32()
+            } else {
+                sx = std.num.min(w - 1, sx / block * block + block / 2)
+                sy = std.num.min(h - 1, sy / block * block + block / 2)
+            }
+            colors.copy_from_slice(i * 4, frame.pixels.view_of(), (sy * w + sx).to_u64() * 4, 4)
+        }
+    }
+    // Read every sample before writing: an overlapping stamp must not copy itself.
+    for i in 0..mask.len() {
+        if mask[i] == 0 { continue }
+        let dst = ((y + i.to_u32() / area.w) * w + x + i.to_u32() % area.w).to_u64() * 4
+        let mix = mask[i].to_f32() / 255.0
+        for c in 0..4 {
+            let old = frame.pixels[dst + c].to_f32()
+            frame.pixels[dst + c] = channel(old + mix * (colors[i * 4 + c].to_f32() - old))
+        }
+    }
+}
+
+fn dab(mut mask: Vec<u8>, area: Frame, x: f32, y: f32, radius: f32) {
+    let left = std.f32.max(0.0, x - radius).to_u64()
+    let top = std.f32.max(0.0, y - radius).to_u64()
+    let right = std.num.min(area.w.to_u64(), (x + radius + 1.0).to_u64())
+    let bottom = std.num.min(area.h.to_u64(), (y + radius + 1.0).to_u64())
+    for row in top..bottom {
+        let dy = (y - row.to_f32()) / radius
+        for col in left..right {
+            let dx = (x - col.to_f32()) / radius
+            let i = row * area.w.to_u64() + col
+            mask[i] = std.num.max(mask[i], channel((1.0 - dx * dx - dy * dy) * 850.0))
+        }
+    }
+}
+
+// Interpolate each masked run between unpainted neighbors. Combine both axes
+// so a whole scratch is repaired at once rather than smearing successive dabs.
+fn heal_axis(frame: image.Image, a: Frame, mask: [u8], mut colors: Vec<u8>, vertical: bool) {
+    let (lines, length) = if vertical { (a.w, a.h) } else { (a.h, a.w) }
+    let step = if vertical { a.w.to_u64() } else { 1u64 }
+    let stride = if vertical { frame.w.to_u64() } else { 1u64 }
+    let extent = if vertical { frame.h } else { frame.w }
+    let offset = if vertical { a.y } else { a.x }
+    for line in 0..lines.to_u64() {
+        let base = if vertical { line } else { line * a.w.to_u64() }
+        let src = (a.y * frame.w + a.x).to_u64() + (if vertical { line } else { line * frame.w.to_u64() })
+        let pos = 0u64
+        while pos < length.to_u64() {
+            if mask[base + pos * step] == 0 { pos += 1; continue }
+            let start = pos
+            while pos < length.to_u64() && mask[base + pos * step] != 0 { pos += 1 }
+            let has_left = offset + start.to_u32() > 0
+            let has_right = offset + pos.to_u32() < extent
+            let left = if has_left { src + start * stride - stride } else if has_right { src + pos * stride } else { src }
+            let right = if has_right { src + pos * stride } else { left }
+            for j in start..pos {
+                let i = (base + j * step) * 4
+                let t = (j - start + 1).to_f32() / (pos - start + 1).to_f32()
+                for c in 0..4 {
+                    let from = frame.pixels[left * 4 + c].to_f32()
+                    let to = frame.pixels[right * 4 + c].to_f32()
+                    let v = if has_left || has_right { from + t * (to - from) } else { frame.pixels[(src + j * stride) * 4 + c].to_f32() }
+                    colors[i + c] = channel(if vertical { (v + colors[i + c].to_f32()) * 0.5 } else { v })
+                }
+            }
+        }
+    }
+}
+
+test "healing spans the whole scratch and clone reads the original source" {
+    provide { Codec } {
+        let img = image.Image { w: 11, h: 11, pixels: Vec.filled<u8>(484, 255) }
+        for i in 3..8 { img.pixels[(55 + i) * 4] = 0 }
+        let from = Point { x: 0.3, y: 0.5 }
+        let to = Point { x: 0.7, y: 0.5 }
+        let strokes = [
+            Stroke { parent: 0, brush: .Heal, radius: 0.16, source: from, points: [from, to] },
+            Stroke { parent: 0, brush: .Clone, radius: 0.16, source: from, points: [Point { x: 0.5, y: 0.2 }] },
+        ]
+        let healed = render_photo(img, Edits { paint: 1 }, strokes)?
+        let stamped = render_photo(img, Edits { paint: 2 }, strokes)?
+        assert healed.pixels[60 * 4] == 255
+        assert stamped.pixels[27 * 4] == 0 && stamped.pixels[60 * 4] == 0
+        assert img.pixels[27 * 4] == 255 && img.pixels[60 * 4] == 0
+    }
+}
+
+test "stamp coordinates invert crop, mirror and rotation" {
+    let e = Edits { turns: 1, mirrored: true, crop: .Square, crop_y: 100.0 }
+    let p = source_point(Point { x: 0.25, y: 0.5 }, framing(800, 400, e), e, 800, 400)
+    assert p == Point { x: 0.75, y: 0.25 }
+}
+
+test "aligned stamp keeps the source offset across brush lifts" {
+    provide { Codec } {
+        let src = image.Image { w: 17, h: 17, pixels: Vec.filled<u8>(17 * 17 * 4, 255) }
+        for x in 4..9 { src.pixels[(4 * 17 + x) * 4] = x.to_u8() }
+        let photo = Photo { path: "", bytes: 1, format: .Png, original_w: 17, original_h: 17,
+            proxy: src.clone() }
+        let s = Editor { photo: .Some(move photo), brush: .Clone }
+        paint(mut s, Point { x: 0.25, y: 0.25 }, true)
+        assert s.doc.strokes.is_empty()
+        paint(mut s, Point { x: 0.25, y: 0.75 }, true)
+        paint(mut s, Point { x: 0.375, y: 0.75 }, false)
+        assert stamp_marker(s) == .Some(Point { x: 0.375, y: 0.25 })
+        s.painting = false
+        s.cursor = .Some(Point { x: 0.5, y: 0.75 })
+        assert stamp_marker(s) == .Some(Point { x: 0.5, y: 0.25 })
+        paint(mut s, Point { x: 0.5, y: 0.75 }, true)
+        let result = render_photo(src, s.doc.edits, s.doc.strokes)?
+        for x in [4u64, 5, 6, 8] { assert result.pixels[(12 * 17 + x) * 4] == x.to_u8() }
+    }
+}
+
+// A sliding sum writes transposed rows. The same pass then blurs vertically.
+fn blur_rows(src: [u8], stride: u64, base: u64, width: u64, height: u64, span: u64, mut dst: Vec<u8>) {
+    for row in 0..height {
+        let start = base + row * stride
+        let sum = [0u64; 4]
+        let right = 0u64
+        let left = 0u64
+        for x in 0..width {
+            while right < width && right <= x + span {
+                for c in 0..4 { sum[c] += src[4*(start+right)+c].to_u64() }
+                right += 1
+            }
+            if left + span < x {
+                for c in 0..4 { sum[c] -= src[4*(start+left)+c].to_u64() }
+                left += 1
+            }
+            for c in 0..4 { dst[4*(x*height+row)+c] = (sum[c] / (right-left)).to_u8() }
+        }
+    }
+}
+
+test "blackout replaces hidden RGB and alpha, blur preserves uniform surroundings" {
+    let img = image.Image { w: 15, h: 9, pixels: Vec.filled<u8>(540, 255) }
+    let at = Point { x: 0.5, y: 0.5 }
+    let stroke = Stroke { parent: 0, brush: .Blackout, radius: 0.28, source: at, points: [at] }
+    img.pixels[271] = 0
+    apply_stroke(mut img, stroke)
+    assert img.pixels.slice(268,272) == [0u8,0,0,255]
+    stroke.brush = .Blur
+    apply_stroke(mut img, stroke)
+    assert img.pixels[0] == 255 && img.pixels[276] > 0 && img.pixels[276] < 255
+}

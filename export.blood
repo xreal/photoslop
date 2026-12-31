@@ -1,0 +1,192 @@
+namespace photoslop
+
+@derive(Copy, Eq, std.Json)
+enum Preset { Original, Website, Social, Email, Custom }
+
+@derive(Copy, Eq, std.Json)
+struct Output {
+    preset: Preset = .Original,
+    // Resolve the original format per file, including mixed JPEG/PNG series.
+    format: Option<Format> = .None,
+    scale: u32 = 0,
+    edge: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    locked: bool = true,
+    quality: u32 = 95,
+    limit_kb: u32 = 0,
+}
+
+fn Output.size(output: Output, frame: Frame) -> (u32, u32) {
+    if output.scale > 0 { return (scaled(frame.w, output.scale, 100), scaled(frame.h, output.scale, 100)) }
+    if output.width > 0 && output.height > 0 { return (output.width, output.height) }
+    if output.width > 0 { return (output.width, scaled(frame.h, output.width, frame.w)) }
+    if output.height > 0 { return (scaled(frame.w, output.height, frame.h), output.height) }
+    fit(frame.w, frame.h, output.edge)
+}
+
+fn Output.with_preset(output: Output, preset: Preset) -> Output {
+    match preset {
+        .Original => Output {}
+        .Website => Output { preset, edge: 1920, quality: 85 }
+        .Social => Output { preset, edge: 1080, quality: 90 }
+        .Email => Output { preset, format: .Some(.Jpeg), edge: 1600, limit_kb: 500 }
+        .Custom => Output { preset, ..output }
+    }
+}
+
+fn Output.format_for(output: Output, original: Format) -> Format {
+    let format = output.format ?? original
+    if format == .Heic { .Jpeg } else { format }
+}
+
+fn Format.extension(format: Format) -> str {
+    match format { .Heic => "heic", .Jpeg => "jpg", .Png => "png", .Webp => "webp" }
+}
+
+@derive(Copy, Eq)
+enum Purpose { Proof, Export, Detail, Clipboard, Thumbnail(u64) }
+
+struct Request {
+    proof_bytes: Vec<u8> = [],
+    purpose: Purpose = .Export,
+    revision: u64,
+    edits: Edits,
+    original_format: Format = .Jpeg,
+    source: Option<image.Image> = .None,
+    marks: Vec<Mark> = [],
+    strokes: Vec<Stroke> = [],
+    batch: Option<BatchJob> = .None,
+    path: str = "",
+}
+
+struct Encoded {
+    purpose: Purpose = .Export,
+    detail: Option<image.Image> = .None,
+    preview: Edits = Edits {},
+    revision: u64 = 0,
+    batch: bool = false,
+    look: Option<Edits> = .None,
+    data: Vec<u8> = [],
+    error: str = "",
+}
+
+fn encode(move frame: image.Image, output: Output, original: Format) -> Vec<u8> needs { Codec } fails { image.Error } {
+    if output.format_for(original) == .Webp { return encode_webp(frame, output.quality)? }
+    if output.format_for(original) == .Png { return image.png_encode(frame)? }
+    let pixels = frame.pixels.view_of()
+    for i in 0..pixels.len() / 4 {
+        if pixels[i * 4 + 3] != 255 {
+            frame = image.flatten_rgba(frame, 0xffffff)?
+            break
+        }
+    }
+    if output.limit_kb == 0 { return image.jpeg_encode_420(frame, output.quality)? }
+    jpeg_under(frame, output.limit_kb.to_u64() * 1000)?
+}
+
+fn jpeg_under(frame: image.Image, budget: u64) -> Vec<u8> fails { image.Error } {
+    let low = 1u32
+    let high = 100u32
+    let best: Vec<u8> = []
+    while low <= high {
+        let q = (low + high) / 2
+        let candidate = image.jpeg_encode_420(frame, q)?
+        if candidate.len() <= budget {
+            best = move candidate
+            low = q + 1
+        } else if q == 1 {
+            return move candidate
+        } else {
+            high = q - 1
+        }
+    }
+    move best
+}
+
+// Only the worker keeps the full-resolution photo. A new source replaces it on the next request.
+fn encoder(requests: std.sync.Channel<Request>, results: std.sync.Channel<Encoded>) needs { Codec, std.sys.Fs } {
+    let source: Option<image.Image> = .None
+    loop {
+        let .Ok(next) = try requests.recv() else { break }
+        if next.batch is .Some(job) {
+            let _ = results.send(run_batch_job(job, next.edits, next.strokes, next.marks))
+            continue
+        }
+        if next.source.is_some() { source = next.source.take() }
+        let result = Encoded { revision: next.revision, purpose: next.purpose }
+        try {
+            let frame = if next.purpose == .Proof {
+                if next.edits.output.format_for(next.original_format) == .Webp {
+                    decode_native(next.proof_bytes, true)?
+                } else { image.decode(next.proof_bytes, image.Caps.default())? }
+            } else if next.purpose is .Thumbnail(_) {
+                thumbnail(next.path, next.edits, next.strokes, next.marks)?
+            } else if source is .Some(original) {
+                render_artwork(original,next.edits,next.strokes,next.marks)?
+            } else { fail image.Error.Unsupported }
+            match next.purpose {
+                .Proof | .Detail | .Thumbnail(_) => {
+                    result.preview = next.edits
+                    result.detail = .Some(move frame)
+                }
+                .Clipboard => result.data = image.png_encode(frame)?
+                .Export => result.data = encode(move frame, next.edits.output, next.original_format)?
+            }
+        } catch {
+            std.sys.IoError { .. } => result.error = "Datei nicht lesbar."
+            err => result.error = "Bild konnte nicht berechnet werden: $err"
+        }
+        let _ = results.send(move result)
+    }
+}
+
+test "JPEG budget uses actual encoded bytes and signals impossible limits" {
+    let src = image.Image { w: 80, h: 64, pixels: Vec.filled<u8>(80 * 64 * 4, 255) }
+    for i in 0..5120u64 { src.pixels[4 * i] = ((i * 37) % 256).to_u8() }
+    let large = image.jpeg_encode_420(src, 100)?
+    let affordable = image.jpeg_encode_420(src, 60)?
+    assert large.len() > affordable.len()
+    let smaller = jpeg_under(src, affordable.len())?
+    assert smaller.len() <= affordable.len()
+    let impossible = jpeg_under(src, 1)?
+    assert impossible.len() > 1
+}
+
+test "PNG keeps transparency and JPEG composites it on white" {
+    provide { Codec } {
+        let src = image.Image { w: 1, h: 1, pixels: [0, 0, 0, 0] }
+        let png = encode(src.clone(), Output {}, .Png)?
+        let jpeg = encode(move src, Output { format: .Some(.Jpeg) }, .Png)?
+        assert image.decode(png, image.Caps.default())?.pixels[3] == 0
+        assert image.decode(jpeg, image.Caps.default())?.pixels == [255u8, 255, 255, 255]
+    }
+}
+
+test "proof decodes the final file and keeps the previous canvas steady during recompression" {
+    provide { Codec, std.sys.MemFs } {
+        let s = Editor { proof: true, proof_ready: true, proof_frame: .Some(original_frame(12, 8, 0)) }
+        let src = image.Image { w: 24, h: 16, pixels: Vec.filled<u8>(24 * 16 * 4, 255) }
+        assert install_photo(mut s, "test.png", move src, 100, .Png)
+        edit(mut s, .Scale(50), 1)
+        edit(mut s, .Format(.Some(.Jpeg)), 2)
+        edit(mut s, .Quality(45), 3)
+        let .Some(photo) = s.photo else { assert false; return }
+        assert !s.proof_ready && visible_frame(s, photo).w == 12
+        let actual = image.Image { w: 12, h: 8, pixels: Vec.filled<u8>(12 * 8 * 4, 20) }
+        s.encoded = image.jpeg_encode_420(actual, 45)?
+        let reference = image.decode(s.encoded, image.Caps.default())?
+        let .Some(job) = next_request(mut s, 9) else { assert false; return }
+        assert job.purpose == .Proof
+        let requests = std.sync.Channel.unbounded<Request>()
+        let results = std.sync.Channel.unbounded<Encoded>()
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move results)
+        let _ = requests.send(move job)
+        requests.close()
+        encoder(requests, results)
+        let .Ok(result) = results.try_recv() else { assert false; return }
+        let .Some(frame) = result.detail else { assert false; return }
+        assert frame.w == 12 && frame.h == 8 && frame.pixels == reference.pixels
+    }
+}

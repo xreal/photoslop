@@ -1,0 +1,150 @@
+namespace photoslop
+
+fn channel(value: f32) -> u8 {
+    std.f32.round(std.f32.clamp(value, 0.0, 255.0)).to_u8()
+}
+
+fn adjust(mut frame: image.Image, e: Edits) {
+    if e.sharpness > 0.0 { sharpen(mut frame, e.sharpness) }
+    if e.whites == 0.0 && e.blacks == 0.0 && e.hue == 0.0 && e.saturation == 0.0 && e.tint == 0.0 && !e.mono && e.shadows == 0.0 && e.highlights == 0.0 && e.ev == 0.0 && e.contrast == 0.0 && e.warmth == 0.0 && e.vibrance == 0.0 { return }
+    // Exposure operates in linear light. Cache the transfer for the 256 possible channel values.
+    let red = [0u8; 256]
+    let green = [0u8; 256]
+    let blue = [0u8; 256]
+    for i in 0..256 {
+        let light = color.from_srgb_u8(i.to_u8())
+        let lit = color.exposure(color.Rgb.new(light, light, light), e.ev)
+        let tone = color.to_srgb_u8(lit.r).to_f32()
+        let value = (tone - 128.0) * (1.0 + e.contrast / 100.0) + 128.0
+        let t = tone / 255.0
+        value += 4.0 * t * (1.0 - t) * (e.shadows * (1.0 - t) + e.highlights * t)
+        value += 0.75 * (e.whites * t * t + e.blacks * (1.0 - t) * (1.0 - t))
+        red[i] = channel(value * (1.0 + e.warmth / 200.0))
+        green[i] = channel(value * (1.0 - e.tint / 200.0))
+        blue[i] = channel(value * (1.0 - e.warmth / 200.0))
+    }
+    // Rotate around the neutral RGB axis; greys are invariant.
+    let radians = e.hue * 0.017453293
+    let c = std.f32.cos(radians)
+    let s = std.f32.sin(radians) * 0.57735027
+    let i = 0u64
+    while i < frame.pixels.len() {
+        let r = red[frame.pixels[i].to_u64()]
+        let g = green[frame.pixels[i + 1].to_u64()]
+        let b = blue[frame.pixels[i + 2].to_u64()]
+        if e.hue != 0.0 && !e.mono {
+            let (x, y, z) = (r.to_f32(), g.to_f32(), b.to_f32())
+            let base = (1.0 - c) * (x + y + z) / 3.0
+            r = channel(base + c*x + s*(z-y))
+            g = channel(base + c*y + s*(x-z))
+            b = channel(base + c*z + s*(y-x))
+        }
+        if e.mono || e.vibrance != 0.0 || e.saturation != 0.0 {
+            let luma = r.to_f32() * 0.2126 + g.to_f32() * 0.7152 + b.to_f32() * 0.0722
+            let range = std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+            let amount = if e.mono { -1.0 } else { (1.0 + e.saturation / 100.0) * (1.0 + e.vibrance / 100.0 * (1.0 - range.to_f32() / 255.0)) - 1.0 }
+            r = channel(r.to_f32() + (r.to_f32() - luma) * amount)
+            g = channel(g.to_f32() + (g.to_f32() - luma) * amount)
+            b = channel(b.to_f32() + (b.to_f32() - luma) * amount)
+        }
+        frame.pixels[i] = r
+        frame.pixels[i + 1] = g
+        frame.pixels[i + 2] = b
+        i += 4
+    }
+}
+
+// Ignore transparent pixels and let the brightest 2% clip rather than metering on specular highlights.
+fn enhance(src: image.Image, mut e: Edits) {
+    let histogram = [0u64; 256]
+    let count = 0u64
+    let total = 0u64
+    let p = src.pixels.view_of()
+    for i in 0..p.len() / 4 {
+        let at = i * 4
+        if p[at + 3] < 128 { continue }
+        let y = (54 * p[at].to_u64() + 183 * p[at + 1].to_u64() + 19 * p[at + 2].to_u64()) / 256
+        histogram[y] += 1
+        total += y
+        count += 1
+    }
+    if count == 0 { return }
+    let bright = 255u64
+    let above = 0u64
+    while bright > 0 {
+        above += histogram[bright]
+        if above * 50 >= count { break }
+        bright -= 1
+    }
+    let mean = total.to_f32() / count.to_f32()
+    let lift = (122.0 - mean) / 78.0
+    let headroom = std.f32.max(0.0, (248.0 - bright.to_f32()) / 90.0)
+    e.ev = std.f32.round(std.f32.clamp(lift, -0.7, std.f32.min(headroom, 1.2)) * 10.0) / 10.0
+    e.contrast = if bright.to_f32() - mean < 80.0 { 14.0 } else { 6.0 }
+    e.vibrance = 12.0
+}
+
+test "exposure is relative to the source and reset restores every channel" {
+    let source = image.Image { w: 1, h: 1, pixels: [0, 100, 255, 43] }
+    let bright = render(source, Edits { ev: 1.0 })?
+    assert bright.pixels == [0u8, 138, 255, 43]
+    let reset = render(source, Edits {})?
+    assert reset.pixels == [0u8, 100, 255, 43]
+}
+
+// Keep only three source rows while sharpening the final output size.
+fn sharpen(mut frame: image.Image, strength: f32) {
+    if frame.w < 3 || frame.h < 3 { return }
+    let stride = frame.w.to_u64() * 4
+    let above = frame.pixels.slice(0, stride)
+    let row = Vec.filled<u8>(stride, 0)
+    for y in 1..frame.h.to_u64() - 1 {
+        let start = y * stride
+        row.copy_from_slice(0, frame.pixels.view_of(), start, stride)
+        for x in 1..frame.w.to_u64() - 1 {
+            for c in 0..3 {
+                let i = x * 4 + c
+                let mean = (above[i].to_f32() + row[i - 4].to_f32() + row[i + 4].to_f32() +
+                    frame.pixels[start + stride + i].to_f32()) * 0.25
+                let v = row[i].to_f32()
+                frame.pixels[start + i] = channel(v + (v - mean) * strength / 100.0)
+            }
+        }
+        std.mem.swap(mut above, mut row)
+    }
+}
+
+fn dropper_input(move ev: ui.InputEvent) -> ui.Reply<Action> {
+    if ev.kind is .Down { button: .Left, .. } {
+        return .Send(.Sample(Point { x: ui.clamp01(ev.x / ev.rect.w), y: ui.clamp01(ev.y / ev.rect.h) }))
+    }
+    .Pass
+}
+
+fn neutral_sample(src: image.Image, at: Point) -> Option<Action> {
+    let x = std.f32.round(pixel(ui.clamp01(at.x), src.w)).to_u64()
+    let y = std.f32.round(pixel(ui.clamp01(at.y), src.h)).to_u64()
+    let rgb = [0.0f32; 3]
+    for row in y - std.num.min(y, 2u64)..std.num.min(y + 3, src.h.to_u64()) {
+        for col in x - std.num.min(x, 2u64)..std.num.min(x + 3, src.w.to_u64()) {
+            let i = (row * src.w.to_u64() + col) * 4
+            if src.pixels[i + 3] < 128 { continue }
+            for c in 0..3 { rgb[c] += src.pixels[i + c].to_f32() }
+        }
+    }
+    let (r,g,b) = (rgb[0],rgb[1],rgb[2])
+    if r*g*b == 0.0 { return .None }
+    let warm = (b-r) / (r+b)
+    let tint = 1.0 - r * (1.0 + warm) / g
+    .Some(.Neutral(std.f32.round(std.f32.clamp(200.0*warm, -100.0, 100.0)), std.f32.round(std.f32.clamp(200.0*tint, -100.0, 100.0))))
+}
+
+test "white balance neutralizes the sample in a single undo step" {
+    let src = image.Image { w: 1, h: 1, pixels: [120,100,80,255] }
+    let .Some(action) = neutral_sample(src, Point { x: 1.0, y: 1.0 }) else { assert false; return }
+    let s = Editor {}
+    edit(mut s, action, 1)
+    assert render(src, s.doc.edits)?.pixels == [96u8,96,96,255]
+    edit(mut s, .Undo, 2)
+    assert s.doc.edits == Edits {}
+}

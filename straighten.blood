@@ -1,0 +1,127 @@
+namespace photoslop
+
+// Inverse mapping before cropping. The largest inset rectangle of the
+// same aspect fits inside the rotated image, so corners never need padding.
+@derive(Copy)
+struct Tilt { w: f32, h: f32, c: f32, sx: f32, sy: f32, scale: f32, selection: Option<Selection> = .None }
+
+fn tilt(frame: Frame, degrees: f32) -> Tilt {
+    let radians = degrees * 0.017453293
+    let ratio = frame.w.to_f32() / frame.h.to_f32()
+    let c = std.f32.cos(radians)
+    let s = std.f32.sin(radians)
+    let scale = 1.0 / (c + std.f32.abs(s) * std.f32.max(ratio, 1.0 / ratio))
+    Tilt { w: frame.w.to_f32(), h: frame.h.to_f32(), c: c * scale, sx: s * scale / ratio, sy: s * scale * ratio, scale }
+}
+
+fn Tilt.map(t: Tilt, p: Point) -> Point {
+    let x = p.x - 0.5
+    let y = p.y - 0.5
+    Point { x: 0.5 + t.c * x + t.sx * y, y: 0.5 - t.sy * x + t.c * y }
+}
+
+fn photo_transform(w: u32, h: u32, e: Edits) -> Tilt {
+    let t = tilt(original_frame(w, h, e.turns), e.angle)
+    if e.crop == .Free && e.crop_angle != 0.0 { t.selection = .Some(selection_box(e, t.w, t.h)) }
+    t
+}
+
+// Store normalized source coordinates so later changes to crop, size or rotation
+// never move a repair away from the original blemish.
+fn source_point(p: Point, crop: Frame, e: Edits, w: u32, h: u32) -> Point {
+    mapped_point(p, crop, e, photo_transform(w, h, e))
+}
+
+fn mapped_point(p: Point, crop: Frame, e: Edits, t: Tilt) -> Point {
+    let normalized = if t.selection is .Some(s) {
+        let at = s.point(p.x, p.y)
+        Point { x: at.x / t.w, y: at.y / t.h }
+    } else { Point {
+        x: (crop.x.to_f32() + p.x * crop.w.to_f32()) / t.w,
+        y: (crop.y.to_f32() + p.y * crop.h.to_f32()) / t.h,
+    } }
+    let q = if e.angle == 0.0 { normalized } else { t.map(normalized) }
+    let (x, y) = (q.x, q.y)
+    if e.mirrored { x = 1.0 - x }
+    match e.turns {
+        1 => Point { x: y, y: 1.0 - x }
+        2 => Point { x: 1.0 - x, y: 1.0 - y }
+        3 => Point { x: 1.0 - y, y: x }
+        _ => Point { x, y }
+    }
+}
+
+fn straighten(src: image.Image, frame: Frame, edits: Edits) -> image.Image {
+    let t = photo_transform(src.w, src.h, edits)
+    let out = image.Image { w: frame.w, h: frame.h, pixels: Vec.filled<u8>((frame.w * frame.h).to_u64() * 4, 0) }
+    let w = src.w.to_f32()
+    let h = src.h.to_f32()
+    for y in 0..frame.h.to_u64() {
+        for x in 0..frame.w.to_u64() {
+            let at = Point { x: (x.to_f32() + 0.5) / frame.w.to_f32(), y: (y.to_f32() + 0.5) / frame.h.to_f32() }
+            let p = mapped_point(at, frame, edits, t)
+            let sx = std.f32.clamp(p.x * w - 0.5, 0.0, w - 1.0)
+            let sy = std.f32.clamp(p.y * h - 0.5, 0.0, h - 1.0)
+            let x0 = sx.to_u64()
+            let y0 = sy.to_u64()
+            let dx = sx - x0.to_f32()
+            let dy = sy - y0.to_f32()
+            let a = (y0 * src.w.to_u64() + x0) * 4
+            let b = if x0 + 1 < src.w.to_u64() { a + 4 } else { a }
+            let row = if y0 + 1 < src.h.to_u64() { src.w.to_u64() * 4 } else { 0u64 }
+            let dst = (y * frame.w.to_u64() + x) * 4
+            // Weight by coverage before blending so transparent pixels cannot
+            // leave a colored fringe along a rotated edge.
+            let wa = (1.0 - dx) * (1.0 - dy) * src.pixels[a + 3].to_f32()
+            let wb = dx * (1.0 - dy) * src.pixels[b + 3].to_f32()
+            let wc = (1.0 - dx) * dy * src.pixels[a + row + 3].to_f32()
+            let wd = dx * dy * src.pixels[b + row + 3].to_f32()
+            let alpha = wa + wb + wc + wd
+            if alpha < 0.5 { continue }
+            out.pixels[dst + 3] = channel(alpha)
+            for i in 0..3 {
+                let top = src.pixels[a + i].to_f32() * wa + src.pixels[b + i].to_f32() * wb
+                let bottom = src.pixels[a + row + i].to_f32() * wc + src.pixels[b + row + i].to_f32() * wd
+                out.pixels[dst + i] = channel((top + bottom) / alpha)
+            }
+        }
+    }
+    move out
+}
+
+test "straightening keeps the center and fills every corner after rotating and cropping" {
+    let src = image.Image { w: 15, h: 9, pixels: Vec.filled<u8>(540, 255) }
+    src.pixels[(4 * 15 + 7) * 4] = 0
+    for angle in [-45.0f32, -2.5, 30.0] {
+        let e = Edits { turns: 1, angle }
+        let frame = render(src, e)?
+        assert frame.w == 9 && frame.h == 15
+        assert frame.pixels[(7 * 9 + 4) * 4] == 0
+        for i in 0..135 { assert frame.pixels[i * 4 + 3] == 255 }
+        let t = tilt(framing(15, 9, e), angle)
+        for corner in [Point { x: 0.0, y: 0.0 }, Point { x: 1.0, y: 0.0 }] {
+            let from = t.map(corner)
+            assert from.x >= -0.00001 && from.x <= 1.00001 && from.y >= -0.00001 && from.y <= 1.00001
+        }
+    }
+}
+
+test "the free crop is an exact slice of the straightened preview" {
+    let src = image.Image { w: 40, h: 20, pixels: Vec.filled<u8>(3200, 255) }
+    for i in 0..800 { src.pixels[i * 4] = (i % 241).to_u8() }
+    let e = Edits { angle: 12.0, turns: 1, mirrored: true }
+    let full = render(src, e)?
+    let cropped = render(src, Edits { crop: .Free, crop_w: 50.0, crop_h: 50.0, ..e })?
+    let expected = reframe(full, Edits { crop: .Free, crop_w: 50.0, crop_h: 50.0 })
+    assert cropped.pixels == expected.pixels
+}
+
+test "invisible colors do not bleed into the edges of a rotated transparent image" {
+    let src = image.Image { w: 2, h: 2, pixels: [
+        255,0,0,255, 0,0,255,0,
+        255,0,0,255, 0,0,255,0,
+    ] }
+    let frame = render(src, Edits { angle: 45.0 })?
+    assert frame.pixels[7] > 0 && frame.pixels[7] < 255
+    assert frame.pixels[4] == 255 && frame.pixels[6] == 0
+}

@@ -1,0 +1,139 @@
+namespace photoslop
+
+@derive(Copy, Eq)
+struct Frame { x: u32, y: u32, w: u32, h: u32 }
+
+fn fit(w: u32, h: u32, edge: u32) -> (u32, u32) {
+    let longest = std.num.max(w, h)
+    if edge == 0 || longest <= edge { return (w, h) }
+    (scaled(w, edge, longest), scaled(h, edge, longest))
+}
+
+fn scaled(n: u32, numerator: u32, denominator: u32) -> u32 {
+    let result = (n.to_u64() * numerator.to_u64() + denominator.to_u64() / 2) / denominator.to_u64()
+    // A manually entered edge can magnify a very thin image beyond u32.
+    // Keep an oversized value for the pixel budget check before allocating.
+    std.num.clamp(result, 1u64, image.DEFAULT_MAX_PIXELS + 1).to_u32()
+}
+
+fn percent(n: u32, value: f32) -> u32 {
+    std.f32.round(n.to_f32() * std.f32.clamp(value, 0.0, 100.0) / 100.0).to_u32()
+}
+
+fn original_frame(width: u32, height: u32, turns: u32) -> Frame {
+    let (w, h) = if turns % 2 == 0 { (width, height) } else { (height, width) }
+    Frame { x: 0, y: 0, w, h }
+}
+
+fn framing(width: u32, height: u32, e: Edits) -> Frame {
+    let original = original_frame(width, height, e.turns)
+    let (w, h) = (original.w, original.h)
+    if e.crop == .Free && e.crop_angle != 0.0 {
+        let s = selection_box(e, w.to_f32(), h.to_f32())
+        return Frame { x: 0, y: 0, w: std.num.max(1u32, std.f32.round(s.w).to_u32()), h: std.num.max(1u32, std.f32.round(s.h).to_u32()) }
+    }
+    let (rw, rh) = match e.crop {
+        .Original => (w, h)
+        .Square => (1u32, 1u32)
+        .Portrait => (4u32, 5u32)
+        .Wide => (16u32, 9u32)
+        .Story => (9u32, 16u32)
+        .Free => (std.num.max(1u32, percent(w, e.crop_w)), std.num.max(1u32, percent(h, e.crop_h)))
+    }
+    let (cw, ch) = if e.crop is .Free | .Original {
+        (rw, rh)
+    } else if w * rh > h * rw {
+        (scaled(h, rw, rh), h)
+    } else {
+        (w, scaled(w, rh, rw))
+    }
+    Frame { x: percent(w - cw, e.crop_x), y: percent(h - ch, e.crop_y), w: cw, h: ch }
+}
+
+// Address the source directly so rotation, mirroring and crop need only one pixel pass.
+fn reframe(src: image.Image, e: Edits) -> image.Image {
+    let rect = framing(src.w, src.h, e)
+    if e.angle != 0.0 || (e.crop == .Free && e.crop_angle != 0.0) { return straighten(src, rect, e) }
+    let w = if e.turns % 2 == 0 { src.w } else { src.h }
+    let pixels = Vec.filled<u8>(rect.w.to_u64() * rect.h.to_u64() * 4, 0)
+    let input = src.pixels.view_of()
+    let at = 0u64
+    for row in 0..rect.h.to_u64() {
+        let y = rect.y + row.to_u32()
+        if e.turns == 0 && !e.mirrored {
+            let count = rect.w.to_u64() * 4
+            pixels.copy_from_slice(at, input, (y * src.w + rect.x).to_u64() * 4, count)
+            at += count
+            continue
+        }
+        for col in 0..rect.w.to_u64() {
+            let x = rect.x + col.to_u32()
+            if e.mirrored { x = w - 1 - x }
+            let (sx, sy) = match e.turns {
+                1 => (y, src.h - 1 - x)
+                2 => (src.w - 1 - x, src.h - 1 - y)
+                3 => (src.w - 1 - y, x)
+                _ => (x, y)
+            }
+            let from = (sy * src.w + sx).to_u64() * 4
+            for c in 0..4 { pixels[at + c] = input[from + c] }
+            at += 4
+        }
+    }
+    image.Image { w: rect.w, h: rect.h, pixels: move pixels }
+}
+
+fn render(src: image.Image, e: Edits) -> image.Image fails { image.Error } {
+    let frame = framing(src.w, src.h, e)
+    let (w, h) = e.output.size(frame)
+    if w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS { fail image.Error.Unsupported }
+    let result = if e.angle == 0.0 && e.crop_angle == 0.0 && e.turns == 0 && !e.mirrored && frame.w == src.w && frame.h == src.h {
+        if w == src.w && h == src.h { src.clone() } else { image.resize(src, w, h)? }
+    } else {
+        let cropped = reframe(src, e)
+        if w == frame.w && h == frame.h { move cropped } else { image.resize(cropped, w, h)? }
+    }
+    adjust(mut result, e)
+    move result
+}
+
+test "resize respects portrait, landscape, original size and tiny images" {
+    assert fit(6000, 4000, 1600) == (1600u32, 1067u32)
+    assert fit(3000, 4000, 1600) == (1200u32, 1600u32)
+    assert fit(1, 20000, 1600) == (1u32, 1600u32)
+    assert fit(480, 320, 1600) == (480u32, 320u32)
+    assert fit(6000, 4000, 0) == (6000u32, 4000u32)
+}
+
+test "crop position is in the rotated and mirrored image" {
+    let src = image.Image { w: 3, h: 2, pixels: [
+        1,0,0,255, 2,0,0,255, 3,0,0,255,
+        4,0,0,255, 5,0,0,255, 6,0,0,255,
+    ] }
+    let e = Edits { turns: 1, crop: .Square, crop_y: 100.0 }
+    let a = reframe(src, e)
+    assert a.pixels == [5u8,0,0,255, 2,0,0,255, 6,0,0,255, 3,0,0,255]
+    e.mirrored = true
+    let b = reframe(src, e)
+    assert b.pixels == [2u8,0,0,255, 5,0,0,255, 3,0,0,255, 6,0,0,255]
+}
+
+test "exact pixel sizes use the crop ratio unless explicitly unlocked" {
+    let src = image.Image { w: 12, h: 8, pixels: Vec.filled<u8>(384, 255) }
+    let s = Editor {}
+    edit(mut s, .Width(9), 1)
+    let resized = render(src, s.doc.edits)?
+    assert resized.w == 9 && resized.h == 6
+    edit(mut s, .Rotate, 2)
+    edit(mut s, .Height(9), 3)
+    let portrait = render(src, s.doc.edits)?
+    assert portrait.w == 6 && portrait.h == 9
+    s.output_w = portrait.w
+    s.output_h = portrait.h
+    edit(mut s, .LockRatio, 4)
+    edit(mut s, .Height(7), 5)
+    let free = render(src, s.doc.edits)?
+    assert free.w == 6 && free.h == 7
+    edit(mut s, .Preset(.Original), 6)
+    assert s.doc.edits.output == Output {}
+}

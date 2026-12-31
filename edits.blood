@@ -1,0 +1,372 @@
+namespace photoslop
+
+@derive(Copy, Eq)
+enum Tab { Markup, Bild, Schnitt, Retusche, Ausgabe }
+
+@derive(Copy, Eq, std.Json)
+enum Crop { Original, Square, Portrait, Wide, Story, Free }
+
+@derive(Copy, Eq, std.Json)
+enum Format { Jpeg, Png, Webp, Heic }
+
+@derive(Copy, Eq, std.Json)
+struct Edits {
+    tint: f32 = 0.0,
+    hue: f32 = 0.0,
+    saturation: f32 = 0.0,
+    whites: f32 = 0.0,
+    blacks: f32 = 0.0,
+    shadows: f32 = 0.0,
+    highlights: f32 = 0.0,
+    sharpness: f32 = 0.0,
+    mono: bool = false,
+    markup: u64 = 0,
+    paint: u64 = 0,
+    ev: f32 = 0.0,
+    contrast: f32 = 0.0,
+    warmth: f32 = 0.0,
+    vibrance: f32 = 0.0,
+    crop: Crop = .Original,
+    crop_x: f32 = 50.0,
+    crop_y: f32 = 50.0,
+    crop_w: f32 = 80.0,
+    crop_h: f32 = 80.0,
+    turns: u32 = 0,
+    angle: f32 = 0.0,
+    crop_angle: f32 = 0.0,
+    mirrored: bool = false,
+    output: Output = Output {},
+}
+
+enum Action {
+    Discard, Resume, Keep, Cancel,
+    ToggleFill, FillColor(u32), FillOpacity(f32),
+    Deselect, FinishText, Label(str), MoveLabel(ui.DragEvent, ui.Size, ui.Size),
+    Shape(Shape), Ink(u32), Face(u32), Weight(f32), Backplate, RemoveMark, Draw(ui.DragEvent),
+    Toggle(u64), Range(u64), SelectAll, ClearSelection,
+    Grid, Fullscreen, Back, Pick(u64), Highlight(u64), Popup(Popup),
+
+    Previous, Next, BatchAuto, ApplyLook, BatchSave, StopBatch,
+    ToggleAdvanced, Dropper, Sample(Point), Neutral(f32, f32), Tint(f32), Hue(f32), Saturation(f32), Whites(f32), Blacks(f32),
+    Scale(u32), StoreSize, RemoveSize(u64), RecallSize(u64), Proof,
+    Shadows(f32), Highlights(f32), Sharpness(f32), Mono,
+    Brush(Brush), BrushSize(f32), PickSource, Paint(Point), Hover(Point), FinishPaint, LeavePhoto, StampAt(Point), Selection(ui.DragEvent),
+    Straighten(f32), CropAngle(f32), Width(u32), Height(u32), LockRatio,
+    Paste, CopyImage, Zoom(f32), Magnify(f32, f32, f32), MoveView(ui.DragEvent),
+    Open, Export, Tab(Tab), Exposure(f32), Contrast(f32), Warmth(f32), Vibrance(f32),
+    Auto, Reset, Compare, Undo, Redo, FinishCrop, CancelCrop, Crop(Crop), CropX(f32), CropY(f32), CropW(f32),
+    CropH(f32), StartPan, Pan(f32, f32), Rotate, Mirror, Preset(Preset), Edge(u32), Format(Option<Format>), Quality(u32), Limit(u32),
+}
+
+@derive(Default, std.Json)
+struct Document {
+    saved: Edits = Edits {},
+    edits: Edits = Edits {},
+    undo: Vec<Edits> = [],
+    redo: Vec<Edits> = [],
+    layers: Vec<Vec<Mark>> = [],
+    strokes: Vec<Stroke> = [],
+}
+
+struct Editor {
+    folder: str = "",
+    resume_path: str = "",
+    checkpoint_at: u64 = 0,
+    pending_paths: Vec<str> = [],
+    pasted: Vec<u8> = [],
+    exiting: bool = false,
+    problem: str = "",
+    photo: Option<Photo> = .None,
+    texture: ui.ImageId = ui.ImageId.none(),
+    status: str = "",
+    actions: Vec<Action> = [],
+    tab: Tab = .Bild,
+    advanced: bool = false,
+    doc: Document = Document {},
+    files: Vec<Entry> = [],
+    index: u64 = 0,
+    mode: Mode = .Edit,
+    return_to_grid: bool = false,
+    popup: Popup = .None,
+    anchor: u64 = 0,
+    highlight: u64 = 0,
+    thumbnails: Vec<Thumbnail> = [],
+
+    batch: Batch = Batch {},
+    editing_text: bool = false,
+    label_row: u64 = 0,
+    label_start: Point = Point { x: 0.0, y: 0.0 },
+    edit_on_click: bool = false,
+    dragging_mark: bool = false,
+    moving_marks: bool = false,
+    tip_owner: ui.Id = ui.Id.none(),
+    tip_due: u64 = 0,
+    pen: Mark = Mark {},
+    sketch: Vec<Point> = [],
+    active: Option<u64> = .None,
+    origin: Mark = Mark {},
+    dropper: bool = false,
+    proof_frame: Option<Frame> = .None,
+    proof_ready: bool = false,
+    proof: bool = false,
+    saved_sizes: Vec<Output> = [],
+    brush: Brush = .Heal,
+    brush_size: f32 = 6.0,
+    stamp: Option<Stamp> = .None,
+    painting: bool = false,
+    cursor: Option<Point> = .None,
+    hand: bool = false,
+    shift: bool = false,
+    pixel_scale: f32 = 1.0,
+    space: ui.Size = canvas_space(WINDOW_W, WINDOW_H, false),
+    viewport: Viewport = Viewport {},
+    copy_pending: bool = false,
+    detail_pending: bool = false,
+    empty_width: bool = false,
+    empty_height: bool = false,
+    crop_start: Option<CropCheckpoint> = .None,
+    selection: Selection = Selection {},
+    before: bool = false,
+    output_w: u32 = 0,
+    output_h: u32 = 0,
+    export_failed: bool = false,
+    pan_x: f32 = 0.0,
+    pan_y: f32 = 0.0,
+    over_limit: bool = false,
+    encoded: Vec<u8> = [],
+    encode_at: u64 = 0,
+    revision: u64 = 0,
+    pending_source: Option<image.Image> = .None,
+    save_pending: bool = false,
+    last_change: u64 = 0,
+    last_action: Action = .Reset,
+}
+
+fn same_slider(a: Action, b: Action) -> bool {
+    match (a, b) {
+        (.Scale(_), .Scale(_)) | (.Tint(_), .Tint(_)) | (.Hue(_), .Hue(_)) |
+        (.Saturation(_), .Saturation(_)) | (.Whites(_), .Whites(_)) | (.Blacks(_), .Blacks(_)) |
+        (.Shadows(_), .Shadows(_)) | (.Highlights(_), .Highlights(_)) |
+        (.Sharpness(_), .Sharpness(_)) |
+        (.Exposure(_), .Exposure(_)) | (.Contrast(_), .Contrast(_)) |
+        (.Warmth(_), .Warmth(_)) | (.Vibrance(_), .Vibrance(_)) |
+        (.CropX(_), .CropX(_)) | (.CropY(_), .CropY(_)) |
+        (.CropW(_), .CropW(_)) | (.CropH(_), .CropH(_)) |
+        (.CropAngle(_), .CropAngle(_)) |
+        (.Straighten(_), .Straighten(_)) | (.Width(_), .Width(_)) | (.Height(_), .Height(_)) |
+        (.Edge(_), .Edge(_)) | (.Quality(_), .Quality(_)) => true
+        _ => false
+    }
+}
+
+fn edit(mut state: Editor, action: Action, now: u64) {
+    let next = state.doc.edits
+    match action {
+        .Tint(value) => next.tint = value
+        .Hue(value) => next.hue = value
+        .Saturation(value) => next.saturation = value
+        .Whites(value) => next.whites = value
+        .Blacks(value) => next.blacks = value
+        .Neutral(warmth, tint) => { next.warmth = warmth; next.tint = tint }
+        .Shadows(value) => next.shadows = value
+        .Highlights(value) => next.highlights = value
+        .Sharpness(value) => next.sharpness = value
+        .Mono => next.mono = !next.mono
+        .Selection(ev) => {
+            if ev.kind is .Start {
+                state.selection = begin_selection(next, ev)
+                return
+            }
+            if ev.kind is .Cancel { return }
+            resize_selection(mut next, state.selection, ev)
+        }
+        .Exposure(value) => next.ev = value
+        .Contrast(value) => next.contrast = value
+        .Warmth(value) => next.warmth = value
+        .Vibrance(value) => next.vibrance = value
+        .Auto => if state.photo is .Some(photo) { enhance(photo.proxy, mut next) }
+        .Reset => next = Edits {}
+        .Crop(crop) => {
+            next.crop = crop
+            next.crop_angle = 0.0
+            next.crop_x = 50.0
+            next.crop_y = 50.0
+        }
+        .CropX(value) => next.crop_x = value
+        .CropY(value) => next.crop_y = value
+        .CropW(value) => next.crop_w = value
+        .CropH(value) => next.crop_h = value
+        .StartPan => {
+            state.pan_x = next.crop_x
+            state.pan_y = next.crop_y
+            state.last_action = action.clone()
+            return
+        }
+        .Pan(dx, dy) => {
+            next.crop_x = std.f32.clamp(state.pan_x - dx, 0.0, 100.0)
+            next.crop_y = std.f32.clamp(state.pan_y - dy, 0.0, 100.0)
+        }
+        .CropAngle(degrees) => next.crop_angle = degrees
+        .Straighten(degrees) => next.angle = degrees
+        .Rotate => next.turns = (next.turns + (if next.mirrored { 3u32 } else { 1u32 })) % 4
+        .Mirror => {
+            next.mirrored = !next.mirrored
+            next.angle = -next.angle
+            next.crop_angle = -next.crop_angle
+        }
+        .Preset(preset) => next.output = next.output.with_preset(preset)
+        .RecallSize(i) => {
+            if i >= state.saved_sizes.len() { return }
+            let size = state.saved_sizes[i]
+            next.output = Output { width: size.width, height: size.height, locked: size.locked, edge: size.edge, scale: size.scale, ..next.output }
+        }
+        .Scale(value) => {
+            next.output = Output { scale: value, width: 0, height: 0, edge: 0, locked: true, ..next.output }
+        }
+        .Edge(value) => {
+            next.output.scale = 0
+            next.output.edge = value
+            next.output.width = 0
+            next.output.height = 0
+        }
+        .LockRatio => {
+            next.output.locked = !next.output.locked
+            if next.output.locked && next.output.width > 0 { next.output.height = 0 }
+        }
+        .Width(px) | .Height(px) => {
+            state.empty_width = action is .Width(_) && px == 0
+            state.empty_height = action is .Height(_) && px == 0
+            state.status = ""
+            if px == 0 { state.save_pending = false; state.copy_pending = false; return }
+            if px > 32000 { state.status = "Bitte 1 bis 32.000 Pixel eingeben."; return }
+            next.output.scale = 0
+            next.output.edge = 0
+            if action is .Width(_) {
+                next.output.width = px
+                next.output.height = if next.output.locked { 0u32 } else { state.output_h }
+            } else {
+                next.output.height = px
+                next.output.width = if next.output.locked { 0u32 } else { state.output_w }
+            }
+            if state.photo is .Some(photo) {
+                let frame = framing(photo.original_w, photo.original_h, next)
+                let (w, h) = next.output.size(frame)
+                if w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS {
+                    state.status = "Maximal 32 Megapixel."
+                    return
+                }
+            }
+        }
+        .Format(format) => {
+            next.output.format = format
+            if !(format is .Some(.Jpeg)) { next.output.limit_kb = 0 }
+        }
+        .Quality(value) => {
+            next.output.quality = value
+            next.output.limit_kb = 0
+        }
+        .Limit(value) => {
+            next.output.limit_kb = value
+            if value > 0 { next.output.format = .Some(.Jpeg) }
+        }
+        .Undo => {
+            let .Some(previous) = state.doc.undo.try_pop() else { return }
+            state.doc.redo.push(state.doc.edits)
+            next = previous
+        }
+        .Redo => {
+            let .Some(future) = state.doc.redo.try_pop() else { return }
+            state.doc.undo.push(state.doc.edits)
+            next = future
+        }
+        _ => return
+    }
+    if !(action is .Undo | .Redo) {
+        if action is .Scale(_) | .RecallSize(_) && state.photo is .Some(photo) {
+            let (w,h) = next.output.size(framing(photo.original_w, photo.original_h, next))
+            if w.to_u64() * h.to_u64() > image.DEFAULT_MAX_PIXELS { state.status = "Maximal 32 Megapixel."; return }
+        }
+        if next == state.doc.edits { return }
+        if next.output != state.doc.edits.output && !(action is .Preset(_) | .Reset) {
+            next.output.preset = .Custom
+        }
+        let dragging = (action is .Pan(_, _) && state.last_action is .Pan(_, _)) ||
+            (action is .Selection(_) && state.last_action is .Selection(_) && !state.selection.fresh)
+        state.selection.fresh = false
+        let sliding = same_slider(action, state.last_action) && now - state.last_change <= 400_000_000
+        if !dragging && !sliding {
+            state.doc.undo.push(state.doc.edits)
+        }
+        state.doc.redo.clear()
+    }
+    state.last_action = action.clone()
+    state.last_change = now
+    state.doc.edits = next
+    state.before = false
+    state.status = ""
+    invalidate_export(mut state, now + 220_000_000)
+}
+
+fn invalidate_export(mut state: Editor, due: u64) {
+    state.proof_ready = false
+    state.revision += 1
+    state.empty_width = false
+    state.empty_height = false
+    state.copy_pending = false
+    state.detail_pending = state.mode == .Full || state.viewport.zoom > 0.0
+    state.encoded = []
+    state.export_failed = false
+    state.over_limit = false
+    state.encode_at = due
+    state.save_pending = false
+    if state.photo is .Some(photo) {
+        let crop = framing(photo.original_w, photo.original_h, state.doc.edits)
+        let (w, h) = state.doc.edits.output.size(crop)
+        state.output_w = w
+        state.output_h = h
+    }
+}
+
+test "one slider drag is one undo step and new edits discard the redo branch" {
+    let s = Editor {}
+    edit(mut s, .Exposure(0.5), 1)
+    edit(mut s, .Exposure(1.0), 2)
+    edit(mut s, .Undo, 3)
+    assert s.doc.edits.ev == 0.0 && s.doc.undo.is_empty()
+    edit(mut s, .Exposure(0.0), 4)
+    edit(mut s, .Redo, 4)
+    assert s.doc.edits.ev == 1.0
+    edit(mut s, .Undo, 5)
+    edit(mut s, .Rotate, 6)
+    assert s.doc.redo.is_empty() && s.doc.edits.turns == 1
+}
+
+test "crop drags start at the current position and undo as a single gesture" {
+    let s = Editor { doc: Document { edits: Edits { crop: .Free, crop_x: 30.0 } } }
+    edit(mut s, .StartPan, 1)
+    edit(mut s, .Pan(35.0, -20.0), 2)
+    assert s.doc.edits.crop_x == 0.0 && s.doc.edits.crop_y == 70.0
+    edit(mut s, .Pan(10.0, -80.0), 900_000_000)
+    assert s.doc.edits.crop_x == 20.0 && s.doc.edits.crop_y == 100.0
+    edit(mut s, .Undo, 900_000_001)
+    assert s.doc.edits.crop_x == 30.0 && s.doc.edits.crop_y == 50.0
+}
+
+test "output preserves resolution and format until a preset or explicit change" {
+    let s = Editor {}
+    let original = s.doc.edits.output
+    assert fit(6000, 4000, original.edge) == (6000u32, 4000u32)
+    assert original.format_for(.Png) == .Png && original.format_for(.Jpeg) == .Jpeg
+    assert original.quality == 95 && original.limit_kb == 0
+    edit(mut s, .Crop(.Square), 1)
+    edit(mut s, .Preset(.Email), 2)
+    let email = s.doc.edits.output
+    assert email.edge == 1600 && email.limit_kb == 500 && email.format_for(.Png) == .Jpeg
+    edit(mut s, .Undo, 3)
+    assert s.doc.edits.output == original && s.doc.edits.crop == .Square
+    edit(mut s, .Redo, 4)
+    edit(mut s, .Format(.Some(.Png)), 5)
+    assert s.doc.edits.output.preset == .Custom && s.doc.edits.output.limit_kb == 0
+    edit(mut s, .Reset, 6)
+    assert s.doc.edits.output == original
+}
