@@ -1,0 +1,240 @@
+namespace photoslop
+
+fn settings_folder() -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.Env.var(if std.os.windows() { "LOCALAPPDATA" } else { "HOME" }) ?? ""
+    if base.is_empty() { return "" }
+    let dir = if std.os.macos() { std.path.join(base,"Library/Application Support/PhotoSlop") }
+        else if std.os.windows() { std.path.join(base,"PhotoSlop") }
+        else { std.path.join(base,".local/state/photoslop") }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return "" }
+    dir
+}
+
+fn read_sizes(mut state: Editor) needs { std.sys.Fs } {
+    if state.folder.is_empty() { return }
+    let path = std.path.join(state.folder,"sizes.json")
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path,16384) else { return }
+    let sizes = std.json.decode<Vec<Output>>(data.to_str() ?? "") ?? []
+    for size in sizes {
+        if valid_size(size) && state.saved_sizes.len() < 12 { state.saved_sizes.push(size) }
+    }
+}
+
+fn update_sizes(mut state: Editor, action: Action) needs { std.sys.Fs } {
+    if action is .RemoveSize(i) {
+        if (try state.saved_sizes.remove(i)).is_err() { return }
+    } else {
+        let output = state.doc.edits.output
+        let size = Output { scale: output.scale, edge: output.edge, width: output.width, height: output.height, locked: output.locked }
+        if state.saved_sizes.contains(size) { state.status = "Größe bereits gemerkt."; return }
+        if state.saved_sizes.len() >= 12 { state.status = "Bitte zuerst eine der 12 Größen löschen."; return }
+        state.saved_sizes.push(size)
+    }
+    let path = std.path.join(state.folder,"sizes.json")
+    let json = std.json.encode(state.saved_sizes)
+    if state.folder.is_empty() || (try std.sys.Fs.write_atomic(path,std.bytes.of_str(json))).is_err() {
+        state.status = "Größen nur für diese Sitzung verfügbar."
+    } else { state.status = "Größen aktualisiert" }
+}
+
+fn dirty(state: Editor) -> bool {
+    if state.doc.edits != state.doc.saved { return true }
+    for file in state.files { if file.doc.edits != file.doc.saved { return true } }
+    false
+}
+
+fn forget_session(state: Editor) -> bool needs { std.sys.Fs } {
+    if state.resume_path.is_empty() { return true }
+    let exists = std.sys.Fs.exists(state.resume_path) ?? true
+    !exists || (try std.sys.Fs.remove(state.resume_path)).is_ok()
+}
+
+@derive(std.Json)
+struct Session {
+    index: u64,
+    files: Vec<Entry>,
+}
+
+// One atomic file: JSON on the first line, optional clipboard PNG after the newline.
+// File-backed sessions never contain original image data.
+fn save_session(mut state: Editor) -> bool needs { std.sys.Fs } {
+    if state.resume_path.is_empty() || state.index >= state.files.len() { return false }
+    let snapshot = Session { index: state.index, files: std.mem.take(mut state.files) }
+    std.mem.swap(mut snapshot.files[state.index].doc, mut state.doc)
+    let json = std.json.encode(snapshot)
+    std.mem.swap(mut snapshot.files[state.index].doc, mut state.doc)
+    state.files = move snapshot.files
+    if json.len() > 32*1024*1024 { return false }
+    let data = std.bytes.Bytes.new()
+    data.push_str(json)
+    data.push_byte(10)
+    data.push_bytes(state.pasted)
+    (try std.sys.Fs.write_atomic(state.resume_path, data.view_of())).is_ok()
+}
+
+fn valid_size(o: Output) -> bool {
+    o.width <= 32000 && o.height <= 32000 && o.scale <= 200 && o.quality >= 1 && o.quality <= 100
+}
+
+fn valid_edit(e: Edits, doc: Document) -> bool {
+    e.paint <= doc.strokes.len() && e.markup <= doc.layers.len() && e.turns < 4 &&
+        e.crop_w >= 1.0 && e.crop_w <= 100.0 && e.crop_h >= 1.0 && e.crop_h <= 100.0 &&
+        e.crop_x >= 0.0 && e.crop_x <= 100.0 && e.crop_y >= 0.0 && e.crop_y <= 100.0 &&
+        std.f32.abs(e.crop_angle) <= 180.0 && std.f32.abs(e.angle) <= 45.0 && valid_size(e.output)
+}
+
+fn valid_point(p: Point) -> bool {
+    p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0
+}
+
+fn valid_document(doc: Document) -> bool {
+    if !valid_edit(doc.edits,doc) { return false }
+    for e in doc.undo { if !valid_edit(e,doc) { return false } }
+    for e in doc.redo { if !valid_edit(e,doc) { return false } }
+    for i in 0..doc.strokes.len() {
+        let stroke = doc.strokes[i]
+        if stroke.parent > i || stroke.points.is_empty() || stroke.radius <= 0.0 || stroke.radius > 1.0 { return false }
+        for p in stroke.points { if !valid_point(p) { return false } }
+    }
+    for layer in doc.layers {
+        for mark in layer {
+            if mark.kind == .Pencil && mark.points.is_empty() { return false }
+            for p in mark.points { if !valid_point(p) { return false } }
+            let plane = mark.plane
+            for corner in [plane.origin, plane.right, plane.bottom] {
+                if std.f32.abs(corner.x) > 1.01 || std.f32.abs(corner.y) > 1.01 { return false }
+            }
+            if mark.fill.opacity < 1.0 || mark.fill.opacity > 100.0 { return false }
+            if mark.weight < 1.0 || mark.weight > 20.0 || mark.text.len() > LABEL_MAX_BYTES || !valid_point(mark.a) || !valid_point(mark.b) { return false }
+        }
+    }
+    true
+}
+
+fn restore_session(mut state: Editor, mut window: ui.Window) -> bool needs { Codec, std.sys.Fs, ui.WindowHost } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(state.resume_path,96*1024*1024+1) else { return false }
+    let data = bytes.view_of()
+    let end = 0u64
+    while end < data.len() && data[end] != 10 { end += 1 }
+    if end == data.len() || end > 32*1024*1024 { return false }
+    let .Ok(json) = try std.text.from_utf8_slice(data[0..end]) else { return false }
+    let .Ok(snapshot) = try std.json.decode<Session>(json) else { return false }
+    let i = snapshot.index
+    if i >= snapshot.files.len() { return false }
+    for file in snapshot.files { if !valid_document(file.doc) { return false } }
+    let pasted = end+1 < data.len()
+    if pasted {
+        let .Ok(src) = try image.decode(data[end+1..data.len()],image.Caps.default()) else { return false }
+        if snapshot.files.len() != 1 || !install_photo(mut state,"Zwischenablage.png",move src,data.len()-end-1,.Png) { return false }
+    } else if !open_photo(mut state,snapshot.files[i].path) { return false }
+    replace_series(mut state,mut window,move snapshot.files,i)
+    let length = data.len()
+    if pasted { state.pasted = std.bytes.Bytes.into_vec(move bytes).slice(end+1,length) }
+    state.status = "Sitzung wiederhergestellt"
+    true
+}
+
+fn request_files(mut state: Editor, mut window: ui.Window, paths: [str]) needs { Codec, std.sys.Fs, ui.WindowHost } {
+    if !dirty(state) { open_series(mut state,mut window,paths); return }
+    state.pending_paths = []
+    for path in paths { state.pending_paths.push(path.clone()) }
+    state.popup = .Replace
+}
+
+fn resolve_dialog(mut state: Editor, mut window: ui.Window, action: Action) needs { Codec, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    let dialog = state.popup
+    state.problem = ""
+    if action is .Resume && dialog == .Recover {
+        if !restore_session(mut state,mut window) {
+            state.problem = "Nicht lesbar. Ist das Original noch am selben Ort?"
+            return
+        }
+        let waiting = std.mem.take(mut state.pending_paths)
+        if !waiting.is_empty() {
+            request_files(mut state,mut window,waiting)
+            return
+        }
+    } else if action is .Keep && dialog == .Quit {
+        if !save_session(mut state) { state.problem = "Sicherung fehlgeschlagen. Bitte exportieren."; return }
+        state.exiting = true
+    } else if action is .Discard {
+        if dialog is .Quit | .Recover && !forget_session(state) {
+            state.problem = "Sitzung konnte nicht gelöscht werden."
+            return
+        }
+        if dialog == .Quit { state.exiting = true }
+        else if dialog == .Paste { paste_photo(mut state,mut window) }
+        else {
+            let paths = std.mem.take(mut state.pending_paths)
+            if !paths.is_empty() { open_series(mut state,mut window,paths) }
+        }
+    } else if !(action is .Cancel) || dialog == .Recover { return }
+    state.pending_paths = []
+    state.popup = .None
+}
+
+fn session_dialog(mut v: ui.View<Action>, state: Editor) {
+    let recover = state.popup == .Recover
+    let quit = state.popup == .Quit
+    let title = if recover { "Letzte Sitzung fortsetzen?" } else { "Nicht exportierte Änderungen" }
+    let message = if recover && !state.pending_paths.is_empty() { "Neue Dateien warten. Erst die Sitzung wiederherstellen oder die Sitzung löschen und die neuen Fotos öffnen?" }
+        else if recover { "Die letzte Bearbeitung ist lokal gesichert. Die Originalfotos werden erneut geöffnet." }
+        else if quit && !state.pasted.is_empty() { "Beim Behalten wird auch das Bild aus der Zwischenablage lokal gespeichert." }
+        else if quit { "Sitzung für den nächsten Start behalten oder die Änderungen verwerfen?" }
+        else { "Beim Öffnen anderer Bilder gehen die bisherigen Änderungen verloren." }
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0,0,0,0.65)) })
+    v.col("dialog", ui.Box { h: .Fill, align: .Center, justify: .Center, style: overlay }) { mut v =>
+        if !recover { v.key(.Escape, ui.Mods {}, .Cancel) }
+        let card = v.style(ui.Style { bg: .Some(CHROME), radius: 16.0, border: .Some(LIFTED), border_w: 1.0 })
+        v.col("card", ui.Box { w: .Fixed { pt: 468.0 }, gap: 16.0, pad: ui.Insets.all(22.0), style: card }) { mut v =>
+            v.text("title",title,v.style(lettering(18.0,ui.FACE_SEMIBOLD,INK)))
+            note(mut v,"message",message,SOFT)
+            if !state.problem.is_empty() { note(mut v,"problem",state.problem,AMBER) }
+            v.row("buttons",ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                push_button(mut v,"discard",if recover { "Sitzung löschen" } else { "Verwerfen" },"","",.Fixed { pt: 130.0 },34.0,.Bare,true,.Discard)
+                if !recover { push_button(mut v,"cancel","Abbrechen","","",.Fixed { pt: 112.0 },34.0,.Tool,true,.Cancel) }
+                if recover || quit {
+                    push_button(mut v,"keep",if recover { "Wiederherstellen" } else { "Sitzung behalten" },"","",.Fixed { pt: 162.0 },34.0,.Primary,
+                        recover || !state.resume_path.is_empty(),if recover { .Resume } else { .Keep })
+                }
+            }
+        }
+    }
+}
+
+test "recovery serializes the active document, strokes, selection and undo state without displacing it" {
+    provide { std.sys.MemFs } {
+        let s = Editor { resume_path: "/session", files: [Entry { path: "/a.png" }, Entry { path: "/b.jpg", selected: true }], index: 1 }
+        edit(mut s,.Exposure(-0.2),1)
+        let at = Point { x: 0.3, y: 0.7 }
+        s.doc.strokes.push(Stroke { parent: 0, brush: .Blackout, radius: 0.1, source: at, points: [at] })
+        s.doc.edits.paint = 1
+        s.doc.layers.push([Mark { text: "Grüße" }])
+        s.doc.edits.markup = 1
+        assert dirty(s)
+        assert save_session(mut s)
+        let data = std.sys.Fs.read_text("/session")?
+        let snapshot = std.json.decode<Session>(data)?
+        assert snapshot.index == 1 && snapshot.files[1].selected
+        let doc = snapshot.files[1].doc
+        assert valid_document(doc) && doc.edits == s.doc.edits && doc.undo.len() == 1
+        assert doc.layers[0][0].text == "Grüße" && doc.strokes[0].points[0] == at
+        s.doc.saved = s.doc.edits
+        assert !dirty(s)
+        s.files[0].doc.edits.ev = 0.5
+        assert dirty(s)
+    }
+}
+
+test "relative size presets survive restart and scale each crop separately" {
+    provide { std.sys.MemFs } {
+        let s = Editor { folder: "/" }
+        edit(mut s,.Scale(50),1)
+        update_sizes(mut s,.StoreSize)
+        let reopened = Editor { folder: "/" }
+        read_sizes(mut reopened)
+        edit(mut reopened,.RecallSize(0),2)
+        assert reopened.doc.edits.output.size(original_frame(6000,4000,0)) == (3000u32,2000u32)
+        assert reopened.doc.edits.output.size(original_frame(800,600,1)) == (300u32,400u32)
+    }
+}

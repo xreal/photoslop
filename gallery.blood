@@ -1,0 +1,245 @@
+namespace photoslop
+
+@derive(Copy, Eq)
+enum Mode { Edit, Grid, Full }
+
+@derive(Copy, Eq)
+enum Popup { None, Series, Export, Quit, Recover, Replace, Paste }
+
+const COLUMNS: u64 = 4
+const ROWS: u64 = 3
+const PAGE: u64 = COLUMNS * ROWS
+
+struct Thumbnail {
+    index: u64,
+    edits: Edits,
+    texture: ui.ImageId = ui.ImageId.none(),
+    w: u32 = 0, h: u32 = 0,
+}
+
+fn show_mode(mut state: Editor, mut window: ui.Window, mode: Mode) needs { Codec, ui.WindowHost } {
+    if mode == state.mode || state.photo.is_none() { return }
+    if (mode == .Full) != (state.mode == .Full) {
+        let _ = ui.WindowHost.toggle_fullscreen(window.host_handle())
+    }
+    if mode == .Full { state.return_to_grid = state.mode == .Grid }
+    state.last_action = .Grid
+    state.mode = mode
+    state.dropper = false
+    state.proof = false
+    state.proof_ready = false
+    state.highlight = state.index
+    state.before = false
+    state.cursor = .None
+    state.viewport = Viewport {}
+    state.status = ""
+    if mode == .Grid {
+        if !page_is_current(state) { clear_thumbnails(mut state, mut window) }
+    } else { preview(mut state, mut window) }
+}
+
+// The worker reads thumbnails one by one without replacing the open original.
+// Keep at most one page of GPU images so returning from the viewer is fast.
+fn clear_thumbnails(mut state: Editor, mut window: ui.Window) needs { ui.WindowHost } {
+    for cell in state.thumbnails {
+        if !cell.texture.is_none() { window.release_image(cell.texture) }
+    }
+    state.thumbnails.clear()
+}
+
+fn thumbnail_edits(state: Editor, i: u64) -> Edits {
+    let source = if i == state.index { state.doc.edits } else { state.files[i].doc.edits }
+    Edits { output: Output {}, ..source }
+}
+
+fn page_is_current(state: Editor) -> bool {
+    for cell in state.thumbnails {
+        if cell.index / PAGE != state.highlight / PAGE || cell.edits != thumbnail_edits(state, cell.index) { return false }
+    }
+    true
+}
+
+fn request_thumbnail(state: Editor) -> Option<Request> {
+    let i = state.highlight / PAGE * PAGE + state.thumbnails.len()
+    if state.thumbnails.len() >= PAGE || i >= state.files.len() { return .None }
+    let doc = thumbnail_edits(state, i)
+    let strokes: Vec<Stroke> = []
+    if doc.paint > 0 {
+        strokes = if i == state.index { state.doc.strokes.clone() } else { state.files[i].doc.strokes.clone() }
+    }
+    let marks = if i == state.index { marks_for(state.doc, doc.markup) } else { marks_for(state.files[i].doc, doc.markup) }
+    .Some(Request { marks: move marks, purpose: .Thumbnail(i), revision: state.revision, path: state.files[i].path.clone(), edits: doc, strokes: move strokes })
+}
+
+fn thumbnail(path: str, edits: Edits, strokes: [Stroke], marks: [Mark]) -> image.Image needs { Codec, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let (src, _, _) = load_photo(path)?
+    let (w, h) = fit(src.w, src.h, 560)
+    let proxy = image.resize(src, w, h)?
+    render_artwork(proxy,edits,strokes,marks)?
+}
+
+fn accept_thumbnail(mut state: Editor, mut window: ui.Window, i: u64, move frame: Option<image.Image>) needs { ui.WindowHost } {
+    if state.mode != .Grid || i != state.highlight / PAGE * PAGE + state.thumbnails.len() { return }
+    let cell = Thumbnail { index: i, edits: thumbnail_edits(state, i) }
+    if frame is .Some(image) {
+        cell.texture = window.upload_image(image.pixels, image.w.to_u64(), image.h.to_u64())
+        cell.w = image.w
+        cell.h = image.h
+    }
+    state.thumbnails.push(move cell)
+}
+
+fn leave_viewer(mut state: Editor, mut window: ui.Window) needs { Codec, ui.WindowHost } {
+    let to_grid = state.mode == .Full && state.return_to_grid
+    show_mode(mut state, mut window, if to_grid { .Grid } else { .Edit })
+}
+
+fn gallery(mut v: ui.View<Action>, state: Editor) {
+    let count = state.files.len()
+    let last = count - 1
+    let i = state.highlight
+    let first = i / PAGE * PAGE
+    let end = std.num.min(first + PAGE, count)
+    let up = if i < COLUMNS { i } else { i - COLUMNS }
+    let down = if i / COLUMNS == last / COLUMNS { i } else { std.num.min(i + COLUMNS, last) }
+    let previous = if first == 0 { i } else { first - PAGE }
+    let next = if end < count { end } else { i }
+    let n = selected_count(state.files)
+    if state.popup == .None {
+        v.key(.Left, ui.Mods {}, .Highlight(i - std.num.min(i, 1u64)))
+        v.key(.Right, ui.Mods {}, .Highlight(std.num.min(i + 1, last)))
+        v.key(.Up, ui.Mods {}, .Highlight(up))
+        v.key(.Down, ui.Mods {}, .Highlight(down))
+        v.key(.Home, ui.Mods {}, .Highlight(0))
+        v.key(.End, ui.Mods {}, .Highlight(last))
+        v.key(.PageUp, ui.Mods {}, .Highlight(previous))
+        v.key(.PageDown, ui.Mods {}, .Highlight(next))
+        v.key(.Space, ui.Mods {}, .Toggle(i))
+        command(mut v, 'a', .SelectAll)
+        v.key(.Enter, ui.Mods {}, .Pick(i))
+        v.key(.Escape, ui.Mods {}, if n > 0 { .ClearSelection } else { .Back })
+        v.key(.Char { ch: 'g' }, ui.Mods {}, .Pick(i))
+        fullscreen_key(mut v)
+    }
+    let gap = 16.0
+    let margin = 20.0
+    let width = (v.width() - margin * 2.0 - gap * (COLUMNS - 1).to_f32()) / COLUMNS.to_f32()
+    let height = (v.height() - TOPBAR_H - 52.0 - margin * 2.0 - gap * (ROWS - 1).to_f32()) / ROWS.to_f32()
+    let base = v.style(ui.Style { bg: .Some(PIT) })
+    let bar = v.style(ui.Style { bg: .Some(CHROME) })
+    v.col("gallery", ui.Box { h: .Fill, style: base }) { mut v =>
+        let inset = if std.os.macos() { 88.0 } else { 20.0 }
+        v.row("header", ui.Box { h: .Fixed { pt: TOPBAR_H }, align: .Center, gap: 12.0, pad: ui.Insets { left: inset, right: 20.0 }, style: bar }) { mut v =>
+            glyph(mut v, "grid", .Grid, 17.0, LEMON)
+            v.text("title", "Übersicht", v.style(lettering(15.0, ui.FACE_SEMIBOLD, INK)))
+            v.text("count", "$count Fotos", v.style(lettering(13.0, ui.FACE_MEDIUM, MUTED)))
+            v.spacer("gap", .Fill, .Hug)
+            if !std.os.linux() { push_button(mut v, "open", "Öffnen", "folder", "", .Fixed { pt: 96.0 }, 32.0, .Tool, true, .Open) }
+            push_button(mut v, "fullscreen", "Vollbild", "", "F", .Fixed { pt: 100.0 }, 32.0, .Tool, true, .Fullscreen)
+            push_button(mut v, "edit", "Bearbeiten", "", "↵", .Fixed { pt: 124.0 }, 32.0, .Primary, true, .Pick(i))
+        }
+        v.col("tiles", ui.Box { h: .Fill, gap, pad: ui.Insets.all(margin) }) { mut v =>
+            for row in 0..(end - first + COLUMNS - 1) / COLUMNS {
+                v.row_ix(row, ui.Box { gap }) { mut v =>
+                    let start = first + row * COLUMNS
+                    for index in start..std.num.min(end, start + COLUMNS) {
+                        photo_tile(mut v, state, index, width, height)
+                    }
+                }
+            }
+        }
+        v.row("footer", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 0.0), style: bar }) { mut v =>
+            if state.batch.mode != .Idle {
+                batch_progress(mut v, state.batch)
+            } else if n > 0 {
+                v.text("chosen", "$n gewählt", v.style(lettering(13.0, ui.FACE_SEMIBOLD, LEMON)))
+                push_button(mut v, "clear", "Aufheben", "", "Esc", .Fixed { pt: 110.0 }, 32.0, .Bare, true, .ClearSelection)
+                v.text_box("status", state.status, .Fill, .Hug, v.style(lettering(12.0, ui.FACE_REGULAR, MUTED)))
+                push_button(mut v, "auto", "Optimieren", "", "", .Fixed { pt: 110.0 }, 32.0, .Tool, true, .BatchAuto)
+                push_button(mut v, "save", "Exportieren …", "", "", .Fixed { pt: 132.0 }, 32.0, .Tool, true, .Popup(.Export))
+            } else {
+                let cmd = symbol("⌘", "Strg")
+                let hint = if state.status.is_empty() { "$cmd-Klick oder Leertaste zum Auswählen   ·   Shift für Bereiche   ·   F für Vollbild" } else { state.status }
+                v.text_box("hint", hint, .Fill, .Hug, v.style(lettering(12.0, ui.FACE_REGULAR, MUTED)))
+            }
+            icon_button(mut v, "previous", "Vorherige Seite", "arrow.left", first > 0, .Highlight(previous))
+            v.text("position", "${i + 1} / $count", v.style(lettering(13.0, ui.FACE_MEDIUM, INK)))
+            icon_button(mut v, "next", "Nächste Seite", "arrow.right", end < count, .Highlight(next))
+        }
+    }
+}
+
+fn photo_tile(mut v: ui.View<Action>, state: Editor, i: u64, width: f32, height: f32) {
+    let name = std.path.file_name(state.files[i].path) ?? "Foto"
+    let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let caption = shorten(name, v.measure_text(name, font), width - 32.0)
+    let chosen = state.files[i].selected
+    let focus = state.highlight == i
+    let surface = ui.Style { bg: .Some(CHROME), hover_bg: .Some(RAISED), radius: 11.0,
+        border_w: 2.0, border: .Some(if focus { LEMON } else if chosen { SOFT } else { LINE }) }
+    v.stack("photo-$i", ui.Box.fixed(width, height).with_style(v.style(surface))) { mut v =>
+        v.col("tile", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(9.0), gap: 6.0 }) { mut v =>
+            v.col("photo", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let slot = i % PAGE
+                if slot >= state.thumbnails.len() {
+                    glyph(mut v, "waiting", .Photo, 24.0, FAINT)
+                } else if state.thumbnails[slot].texture.is_none() {
+                    v.text("error", "Nicht lesbar", v.style(lettering(12.0, ui.FACE_MEDIUM, AMBER)))
+                } else {
+                    let cell = state.thumbnails[slot]
+                    let scale = std.f32.min((width - 20.0) / cell.w.to_f32(), (height - 44.0) / cell.h.to_f32())
+                    v.image("thumb", ui.Size { w: scale * cell.w.to_f32(), h: scale * cell.h.to_f32() }, cell.texture)
+                }
+            }
+            v.text("name", if chosen { "✓  $caption" } else { caption }, v.style(lettering(12.0, ui.FACE_MEDIUM, if chosen { LEMON } else { SOFT })))
+        }
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Action> {
+        if ev.kind is .Down { button: .Left, .. } {
+            if ev.mods.shift { return .Send(.Range(i)) }
+            if ev.mods.cmd || ev.mods.ctrl { return .Send(.Toggle(i)) }
+            return .Send(.Pick(i))
+        }
+        .Pass
+    })
+}
+
+fn view_button(mut v: ui.View<Action>, key: str, label: str, shape: Glyph, action: Action) {
+    pressable(mut v, key, label, .Fixed { pt: 34.0 }, 32.0, .Tool, true, action) { mut v =>
+        glyph(mut v, "icon", shape, 16.0, INK)
+    }
+}
+
+fn arrows(mut v: ui.View<Action>, state: Editor) {
+    let count = state.files.len()
+    icon_button(mut v, "previous", "Vorheriges Foto", "arrow.left", state.index > 0, .Previous)
+    v.text("position", "${state.index + 1} / $count", v.style(lettering(12.0, ui.FACE_SEMIBOLD, INK)))
+    icon_button(mut v, "next", "Nächstes Foto", "arrow.right", state.index + 1 < count, .Next)
+}
+
+fn viewer_bar(mut v: ui.View<Action>, state: Editor, photo: Photo) {
+    if state.files.len() > 1 {
+        view_button(mut v, "grid", "Übersicht (G)", .Grid, .Grid)
+        arrows(mut v, state)
+        mark_button(mut v, state)
+    }
+    let file = std.path.file_name(photo.path) ?? "Foto"
+    let text = if state.status.is_empty() { file } else { state.status }
+    let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let name = shorten(text, v.measure_text(text, font), v.width() - 620.0)
+    v.text_box("file", name, .Fill, .Hug, v.style(lettering(12.0, ui.FACE_MEDIUM, MUTED)))
+    view_button(mut v, "exit", "Vollbild verlassen (Esc)", .Collapse, .Back)
+}
+
+fn mark_button(mut v: ui.View<Action>, state: Editor) {
+    let marked = state.files[state.index].selected
+    push_button(mut v, "select", if marked { "✓ Gewählt" } else { "Auswählen" }, "", "", .Fixed { pt: 94.0 }, 32.0,
+        if marked { .Chosen } else { .Tool }, true, .Toggle(state.index))
+}
+
+fn batch_progress(mut v: ui.View<Action>, batch: Batch) {
+    let label = if batch.mode == .Save { "Bilder exportieren" } else { "Automatisch optimieren" }
+    v.text("progress", "$label · ${batch.current + 1} von ${batch.targets.len()}", v.style(lettering(12.0, ui.FACE_SEMIBOLD, INK)))
+    v.spacer("gap", .Fill, .Hug)
+    push_button(mut v, "stop", "Anhalten", "", "", .Fixed { pt: 106.0 }, 32.0, .Tool, !batch.stop, .StopBatch)
+}

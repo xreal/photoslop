@@ -1,0 +1,303 @@
+namespace photoslop
+
+@derive(std.Json)
+struct Entry {
+    selected: bool = false,
+    path: str,
+    doc: Document = Document {},
+}
+
+@derive(Copy, Eq)
+enum BatchMode { Idle, Optimize, Save }
+
+struct Batch {
+    mode: BatchMode = .Idle,
+    directory: str = "",
+    targets: Vec<u64> = [],
+    current: u64 = 0,
+    failed: u64 = 0,
+    busy: bool = false,
+    stop: bool = false,
+}
+
+fn open_series(mut state: Editor, mut window: ui.Window, paths: [str]) needs { Codec, std.sys.Fs, ui.WindowHost } {
+    let files: Vec<Entry> = []
+    for path in paths {
+        let name = if std.path.is_abs(path) { path.clone() } else { std.sys.Fs.resolve(path) ?? path.clone() }
+        files.push(Entry { path: move name })
+    }
+    for i in 0..files.len() {
+        if open_photo(mut state, files[i].path) {
+            replace_series(mut state, mut window, move files, i)
+            return
+        }
+    }
+}
+
+fn replace_series(mut state: Editor, mut window: ui.Window, move files: Vec<Entry>, index: u64) needs { Codec, ui.WindowHost } {
+    clear_thumbnails(mut state, mut window)
+    state.pasted = []
+    state.files = move files
+    state.anchor = index
+    state.return_to_grid = false
+    state.tab = .Bild
+    state.popup = .None
+    if state.mode != .Full { state.mode = if state.files.len() > 1 { .Grid } else { .Edit } }
+    activate(mut state, mut window, index)
+}
+
+fn select_photo(mut state: Editor, mut window: ui.Window, index: u64) -> bool needs { Codec, std.sys.Fs, ui.WindowHost } {
+    if index >= state.files.len() { return false }
+    if index == state.index { return true }
+    let path = state.files[index].path.clone()
+    if !open_photo(mut state, path) { return false }
+    state.files[state.index].doc = std.mem.take(mut state.doc)
+    activate(mut state, mut window, index)
+    true
+}
+
+fn navigate(mut state: Editor, mut window: ui.Window, forward: bool) needs { Codec, std.sys.Fs, ui.WindowHost } {
+    let dest = state.index
+    loop {
+        if forward {
+            if dest + 1 >= state.files.len() { return }
+            dest += 1
+        } else {
+            if dest == 0 { return }
+            dest -= 1
+        }
+        if select_photo(mut state, mut window, dest) { return }
+    }
+}
+
+// Only the selected document owns a decoded preview. Park its small edit log
+// in the series when switching, and reload pixels rather than caching originals.
+fn activate(mut state: Editor, mut window: ui.Window, index: u64) needs { Codec, ui.WindowHost } {
+    deselect_mark(mut state)
+    state.doc = std.mem.take(mut state.files[index].doc)
+    reset_crop_session(mut state)
+    state.index = index
+    state.highlight = index
+    state.before = false
+    state.proof = false
+    state.dropper = false
+    state.status = ""
+    state.viewport = Viewport {}
+    state.detail_pending = false
+    state.stamp = .None
+    state.cursor = .None
+    state.last_action = .Open
+    preview(mut state, mut window)
+    invalidate_export(mut state, std.perf.now_ns())
+}
+
+fn set_look(mut doc: Document, look: Edits) {
+    let next = Edits {
+        ev: look.ev, contrast: look.contrast, shadows: look.shadows, highlights: look.highlights,
+        tint: look.tint, hue: look.hue, saturation: look.saturation, whites: look.whites, blacks: look.blacks,
+        warmth: look.warmth, vibrance: look.vibrance, sharpness: look.sharpness, mono: look.mono,
+        ..doc.edits
+    }
+    if next == doc.edits { return }
+    doc.undo.push(doc.edits)
+    doc.redo.clear()
+    doc.edits = next
+}
+
+fn start_batch(mut state: Editor, mode: BatchMode) needs { ui.desktop.Host } {
+    if state.files.len() < 2 { return }
+    let targets = batch_targets(state.files)
+    let directory = ""
+    if mode == .Save && !std.os.linux() {
+        let options = ui.desktop.OpenFileOptions {
+            title: .Some("Ziel für ${targets.len()} Bilder"), prompt: .Some("Hier exportieren"),
+            can_choose_files: false, can_choose_directories: true,
+        }
+        let choice = ui.desktop.open_files(options) catch {
+            err => { state.status = "Ordner: $err"; return }
+        }
+        let .Some(paths) = choice else { return }
+        if paths.is_empty() { return }
+        directory = paths[0].clone()
+    }
+    state.save_pending = false
+    state.before = false
+    state.last_action = .BatchSave
+    state.batch = Batch { mode, targets: move targets, directory: move directory }
+    state.status = ""
+}
+
+struct BatchJob {
+    mode: BatchMode,
+    path: str,
+    directory: str,
+}
+
+fn dispatch_batch(mut state: Editor, requests: std.sync.Channel<Request>) {
+    let i = state.batch.targets[state.batch.current]
+    let edits = if i == state.index { state.doc.edits } else { state.files[i].doc.edits }
+    edits.output = state.doc.edits.output
+    let batch = BatchJob { mode: state.batch.mode, path: state.files[i].path.clone(), directory: state.batch.directory.clone() }
+    let strokes: Vec<Stroke> = []
+    if batch.mode == .Save && edits.paint > 0 {
+        strokes = if i == state.index { state.doc.strokes.clone() } else { state.files[i].doc.strokes.clone() }
+    }
+    let marks = if i == state.index { marks_for(state.doc, edits.markup) } else { marks_for(state.files[i].doc, edits.markup) }
+    let _ = requests.send(Request { marks: move marks, revision: state.revision, edits, strokes: move strokes, batch: .Some(move batch) })
+    state.batch.busy = true
+}
+
+fn run_batch_job(job: BatchJob, edits: Edits, strokes: [Stroke], marks: [Mark]) -> Encoded needs { Codec, std.sys.Fs } {
+    let answer = Encoded { batch: true }
+    let (src, _, format) = load_photo(job.path) catch {
+        std.sys.IoError { .. } => { answer.error = "Nicht lesbar"; return move answer }
+        err => { answer.error = "Bildfehler: $err"; return move answer }
+    }
+    if job.mode == .Optimize {
+        let proxy = make_proxy(src) catch {
+            err => { answer.error = "Vorschau: $err"; return move answer }
+        }
+        let next = edits
+        enhance(proxy, mut next)
+        answer.look = .Some(next)
+        return move answer
+    }
+    let data = try {
+        let frame = render_artwork(src,edits,strokes,marks)?
+        encode(move frame, edits.output, format)?
+    } catch {
+        err => { answer.error = "Bildfehler: $err"; return move answer }
+    }
+    if edits.output.limit_kb > 0 && data.len() > edits.output.limit_kb.to_u64() * 1000 {
+        answer.error = "Limit zu klein"
+        return move answer
+    }
+    let ext = edits.output.format_for(format).extension()
+    let stem = std.path.with_extension(job.path, "") ?? job.path.clone()
+    let base = if job.directory.is_empty() { stem.clone() } else { std.path.join(job.directory, std.path.file_name(stem) ?? "Foto") }
+    for n in 1..1001 {
+        let suffix = if n == 1 { "" } else { "-$n" }
+        let result = try save_copy(data, "${base}-photoslop${suffix}.$ext")
+        match result {
+            .Ok(_) => return move answer
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue
+            .Err(_) => { answer.error = "Schreibfehler"; return move answer }
+        }
+    }
+    answer.error = "Kein freier Name"
+    move answer
+}
+
+fn accept_batch(mut state: Editor, mut window: ui.Window, result: Encoded) needs { Codec, ui.WindowHost } {
+    let i = state.batch.targets[state.batch.current]
+    if !result.error.is_empty() {
+        state.batch.failed += 1
+        if state.batch.failed == 1 {
+            let file = std.path.file_name(state.files[i].path) ?? "Foto"
+            state.status = "${shorten(file, file.len().to_f32() * 8.0, 144.0)}: ${result.error}"
+        }
+    } else if result.look is .Some(look) {
+        if i == state.index {
+            set_look(mut state.doc, look)
+            state.last_action = .BatchAuto
+            preview(mut state, mut window)
+            invalidate_export(mut state, std.perf.now_ns())
+        } else {
+            set_look(mut state.files[i].doc, look)
+        }
+    }
+    if result.error.is_empty() && state.batch.mode == .Save {
+        if i == state.index { state.doc.saved = state.doc.edits }
+        else {
+            let edits = state.files[i].doc.edits
+            // Batch settings come from the active photo. Do not mark a different
+            // custom output as saved when that output was never written.
+            if edits.output == state.doc.edits.output || edits.output == (Output {}) {
+                state.files[i].doc.saved = edits
+            }
+        }
+    }
+    state.checkpoint_at = std.perf.now_ns() + 400_000_000
+    state.batch.current += 1
+    state.batch.busy = false
+    if state.batch.stop || state.batch.current == state.batch.targets.len() {
+        let done = state.batch.current - state.batch.failed
+        let label = if state.batch.mode == .Optimize { "optimiert" } else { "exportiert" }
+        let detail = if state.batch.failed == 0 { "" } else { " · ${state.batch.failed} Fehler · ${state.status}" }
+        state.status = "$done von ${state.batch.targets.len()} $label$detail"
+        if state.mode == .Grid { clear_thumbnails(mut state, mut window) }
+        state.batch = Batch {}
+    }
+}
+
+test "batch output skips existing names and leaves originals untouched" {
+    provide { Codec } {
+        provide { std.sys.MemFs } {
+            let photo = image.Image { w: 4, h: 3, pixels: Vec.filled<u8>(48, 255) }
+            let bytes = image.png_encode(photo)?
+            std.sys.Fs.write("/a.png", bytes)?
+            std.sys.Fs.write("/a-photoslop.png", [1, 2])?
+            let job = BatchJob { mode: .Save, path: "/a.png", directory: "/" }
+            let result = run_batch_job(job, Edits { turns: 1 }, [], [])
+            assert result.error.is_empty()
+            assert std.sys.Fs.read("/a.png")? == bytes
+            assert std.sys.Fs.read("/a-photoslop.png")? == [1u8, 2]
+            let (rotated, _, _) = load_photo("/a-photoslop-2.png")?
+            assert rotated.w == 3 && rotated.h == 4
+        }
+    }
+}
+
+test "copying a look preserves each photo's rotated crop, repairs and export settings" {
+    let original = Edits { crop: .Free, crop_angle: -32.0, turns: 2, paint: 1, output: Output { edge: 800 } }
+    let doc = Document { edits: original }
+    let look = Edits { warmth: 9.0, ev: -0.5, mono: true, angle: 4.0, sharpness: 70.0 }
+    set_look(mut doc, look)
+    assert doc.edits == Edits { warmth: 9.0, ev: -0.5, mono: true, sharpness: 70.0, ..original }
+    assert doc.undo.len() == 1 && doc.undo[0] == original
+}
+
+fn selected_count(files: [Entry]) -> u64 {
+    let count = 0u64
+    for file in files { if file.selected { count += 1 } }
+    count
+}
+
+fn batch_targets(files: [Entry]) -> Vec<u64> {
+    let all = selected_count(files) == 0
+    let indices: Vec<u64> = []
+    for i in 0..files.len() { if all || files[i].selected { indices.push(i) } }
+    move indices
+}
+
+fn select_files(mut state: Editor, action: Action) {
+    state.status = ""
+    match action {
+        .Toggle(i) => {
+            if i >= state.files.len() { return }
+            state.anchor = i
+            state.highlight = i
+            state.files[i].selected = !state.files[i].selected
+        }
+        .Range(i) => {
+            if i >= state.files.len() { return }
+            state.highlight = i
+            for j in 0..state.files.len() {
+                state.files[j].selected = j >= std.num.min(i, state.anchor) && j <= std.num.max(i, state.anchor)
+            }
+        }
+        .SelectAll | .ClearSelection => for file in mut state.files { file.selected = action is .SelectAll }
+        _ => {}
+    }
+}
+
+test "batch targets follow toggles and reverse shift ranges, not the active document" {
+    let s = Editor { files: [Entry { path: "a" }, Entry { path: "b" }, Entry { path: "c" }] }
+    select_files(mut s, .Toggle(2))
+    select_files(mut s, .Range(1))
+    assert batch_targets(s.files) == [1u64, 2]
+    select_files(mut s, .Toggle(1))
+    assert batch_targets(s.files) == [2u64]
+    select_files(mut s, .ClearSelection)
+    assert batch_targets(s.files) == [0u64,1,2]
+}
