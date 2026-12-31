@@ -1,0 +1,17 @@
+namespace photoslop
+
+test "zoom fetches the source detail without resizing the clipboard or interrupting export" {
+    let src = image.Image { w: 12, h: 8, pixels: Vec.filled<u8>(384, 255) }
+    let s = Editor {}
+    assert install_photo(mut s, "test.png", move src, 100, .Png)
+    edit(mut s, .Width(6), 1)
+    change_view(mut s, .Zoom(1.0))
+    s.copy_pending = true
+    let .Some(copy) = next_request(mut s, 2) else { assert false; return }
+    assert copy.purpose == .Clipboard && copy.edits.output.width == 6 && copy.source.is_some()
+    let .Some(detail) = next_request(mut s, 500_000_000) else { assert false; return }
+    assert detail.purpose == .Detail && detail.edits.output.width == 0 && detail.source.is_none()
+    let .Some(export) = next_request(mut s, 500_000_000) else { assert false; return }
+    assert export.purpose == .Export && export.edits.output.width == 6
+    assert s.output_w == 6 && s.output_h == 4 && s.doc.undo.len() == 1
+}

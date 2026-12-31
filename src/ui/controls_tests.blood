@@ -1,0 +1,33 @@
+namespace photoslop
+
+test "file sizes read naturally in German" {
+    assert file_size(842) == "842 Bytes"
+    assert file_size(612_345) == "612 KB"
+    assert file_size(999_900) == "1,0 MB"
+    assert file_size(4_830_000) == "4,8 MB"
+}
+
+test "long names keep their start and extension" {
+    assert shorten("Hafen.jpg", 60.0, 100.0) == "Hafen.jpg"
+    let short = shorten("Sommerurlaub an der Küste, letzte Fassung.jpeg", 300.0, 150.0)
+    assert short.starts_with("Sommer") && short.ends_with(".jpeg") && short.contains("…")
+}
+
+test "signed values name their direction" {
+    assert signed(0.0, 1) == "0,0"
+    assert signed(1.5, 1) == "+1,5"
+    assert signed(-12.0, 0) == "−12"
+}
+
+test "dragging catches on the neutral value" {
+    let dial = Dial { label: "", value: 0.0, shown: "", min: -100.0, max: 100.0, step: 1.0, rest: 0.0 }
+    assert dial.at(0.505) == 0.0
+    assert dial.at(0.75) == 50.0
+}
+
+test "a fine scale reaches small angles that an even one would swallow" {
+    let level = Dial { label: "", value: 0.0, shown: "", min: -45.0, max: 45.0, step: 0.1, rest: 0.0, fine: true }
+    for angle in [-45.0f32, -5.0, -0.5, 0.0, 0.5, 1.0, 12.0, 45.0] {
+        assert std.f32.abs(level.at(level.place(angle)) - angle) < 0.01
+    }
+}

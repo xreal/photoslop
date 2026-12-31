@@ -1,0 +1,29 @@
+namespace photoslop
+
+test "a pencil stroke joins samples, selects along the path and undoes in one step" {
+    let s = Editor {}
+    let _ = change_mark(mut s, .Shape(.Pencil))
+    let ev = ui.DragEvent { kind: .Start, rect: ui.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
+        start_x: 10.0, start_y: 10.0, x: 10.0, y: 10.0, dx: 0.0, dy: 0.0 }
+    assert !change_mark(mut s, .Draw(ev))
+    ev.kind = .Move
+    ev.x = 90.0
+    ev.dx = 80.0
+    assert !change_mark(mut s, .Draw(ev))
+    ev.kind = .End
+    ev.y = 90.0
+    ev.dy = 80.0
+    assert change_mark(mut s, .Draw(ev))
+    let marks = marks_for(s.doc, s.doc.edits.markup)
+    assert hit_mark(marks, Point { x: 0.5, y: 0.1 }, ev.rect, Plane {}) == .Some(0)
+    assert hit_mark(marks, Point { x: 0.5, y: 0.5 }, ev.rect, Plane {}).is_none()
+    provide { Codec } {
+        let frame = image.Image { w: 101, h: 101, pixels: Vec.filled<u8>(101 * 101 * 4, 0) }
+        draw_marks(mut frame, marks, Plane {})
+        assert frame.pixels[(10 * 101 + 50) * 4 + 3] == 255
+        assert frame.pixels[(50 * 101 + 90) * 4 + 3] == 255
+        assert frame.pixels[(50 * 101 + 50) * 4 + 3] == 0
+    }
+    edit(mut s, .Undo, std.perf.now_ns())
+    assert s.doc.edits.markup == 0
+}

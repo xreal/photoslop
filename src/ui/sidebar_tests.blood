@@ -1,0 +1,8 @@
+namespace photoslop
+
+test "the crop hint only offers dragging when the frame can move" {
+    let pixel = image.Image { w: 1, h: 1, pixels: [0, 0, 0, 255] }
+    let photo = Photo { path: "", bytes: 0, format: .Jpeg, original_w: 1000, original_h: 1000, proxy: move pixel }
+    assert crop_freedom(photo, Edits { crop: .Square }) == (false, false)
+    assert crop_freedom(photo, Edits { crop: .Wide }) == (false, true)
+}

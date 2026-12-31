@@ -14,3 +14,5 @@ Everything under `src/` is one namespace, `photoslop`. Folders only group files,
 - `src/ui/`: views, controls and icons
 - `native/`: C and Objective-C behind the `photoslop_*` symbols, one file per platform plus shared `formats.c`
 - `assets/`: app icon and macOS `Info.plist`
+
+Tests live next to the code they cover, as `<file>_tests.blood`.

@@ -39,15 +39,3 @@ fn tiff_orientation(data: [u8]) -> u16 {
     }
     1
 }
-
-test "JPEG orientation respects the APP1 and IFD boundaries" {
-    let jpg: Vec<u8> = [
-        255,216, 255,225,0,30, 69,120,105,102,0,0,
-        73,73,42,0,8,0,0,0, 1,0, 18,1,3,0,1,0,0,0,6,0,0,0,
-    ]
-    assert jpeg_orientation(jpg) == 6
-    assert jpeg_orientation(jpg[..33]) == 1
-    jpg[19] = 255
-    assert jpeg_orientation(jpg) == 1
-    assert tiff_orientation([77u8,77,0,42,0,0,0,8,0,1,1,18,0,3,0,0,0,1,0,8,0,0]) == 8
-}

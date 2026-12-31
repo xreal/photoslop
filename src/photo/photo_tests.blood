@@ -1,0 +1,10 @@
+namespace photoslop
+
+test "export refuses to overwrite an existing photo" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/source.jpg", [1, 2, 3])?
+        let result = try save_copy([4, 5, 6], "/source.jpg")
+        assert result is .Err(std.sys.IoError { kind: .Exists, .. })
+        assert std.sys.Fs.read("/source.jpg")? == [1u8, 2, 3]
+    }
+}

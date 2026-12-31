@@ -1,0 +1,39 @@
+namespace photoslop
+
+test "batch output skips existing names and leaves originals untouched" {
+    provide { Codec } {
+        provide { std.sys.MemFs } {
+            let photo = image.Image { w: 4, h: 3, pixels: Vec.filled<u8>(48, 255) }
+            let bytes = image.png_encode(photo)?
+            std.sys.Fs.write("/a.png", bytes)?
+            std.sys.Fs.write("/a-photoslop.png", [1, 2])?
+            let job = BatchJob { mode: .Save, path: "/a.png", directory: "/" }
+            let result = run_batch_job(job, Edits { turns: 1 }, [], [])
+            assert result.error.is_empty()
+            assert std.sys.Fs.read("/a.png")? == bytes
+            assert std.sys.Fs.read("/a-photoslop.png")? == [1u8, 2]
+            let (rotated, _, _) = load_photo("/a-photoslop-2.png")?
+            assert rotated.w == 3 && rotated.h == 4
+        }
+    }
+}
+
+test "copying a look preserves each photo's rotated crop, repairs and export settings" {
+    let original = Edits { crop: .Free, crop_angle: -32.0, turns: 2, paint: 1, output: Output { edge: 800 } }
+    let doc = Document { edits: original }
+    let look = Edits { warmth: 9.0, ev: -0.5, mono: true, angle: 4.0, sharpness: 70.0 }
+    set_look(mut doc, look)
+    assert doc.edits == Edits { warmth: 9.0, ev: -0.5, mono: true, sharpness: 70.0, ..original }
+    assert doc.undo.len() == 1 && doc.undo[0] == original
+}
+
+test "batch targets follow toggles and reverse shift ranges, not the active document" {
+    let s = Editor { files: [Entry { path: "a" }, Entry { path: "b" }, Entry { path: "c" }] }
+    select_files(mut s, .Toggle(2))
+    select_files(mut s, .Range(1))
+    assert batch_targets(s.files) == [1u64, 2]
+    select_files(mut s, .Toggle(1))
+    assert batch_targets(s.files) == [2u64]
+    select_files(mut s, .ClearSelection)
+    assert batch_targets(s.files) == [0u64,1,2]
+}

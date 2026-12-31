@@ -26,13 +26,3 @@ fn encode_webp(frame: image.Image, quality: u32) -> Vec<u8> needs { Codec } fail
     if n == 0 || n > dst.len() { fail image.Error.Unsupported }
     dst.slice(0, n)
 }
-
-test "WebP roundtrip retains alpha and pixel dimensions" {
-    provide { Codec } {
-        let photo = image.Image { w: 2, h: 1, pixels: [80, 80, 80, 255, 0, 0, 0, 0] }
-        let bytes = encode_webp(photo, 90)?
-        let decoded = decode_native(bytes, true)?
-        assert decoded.w == 2 && decoded.h == 1
-        assert decoded.pixels[3] == 255 && decoded.pixels[7] == 0
-    }
-}

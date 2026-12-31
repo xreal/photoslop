@@ -1,0 +1,33 @@
+namespace photoslop
+
+test "inline text and style commit together, cancel restores the original" {
+    let s = Editor { tab: .Markup }
+    let down = ui.DragEvent { kind: .Start, rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 },
+        start_x: 100.0, start_y: 100.0, x: 100.0, y: 100.0, dx: 0.0, dy: 0.0 }
+    let up = ui.DragEvent { kind: .End, ..down }
+    let _ = change_mark(mut s, .Draw(down))
+    assert s.editing_text && s.pen.text.is_empty()
+    let _ = change_mark(mut s, .FinishText)
+    assert s.doc.undo.is_empty() && s.doc.layers.is_empty()
+
+    for action in [Action.Draw(down), .Label("Grü"), .Label("Grüße"), .Backplate, .FinishText] {
+        let _ = change_mark(mut s, action)
+    }
+    assert s.doc.undo.len() == 1 && s.doc.layers.len() == 1
+    let original = s.pen.clone()
+    assert original.text == "Grüße" && original.plate
+
+    for action in [Action.Draw(down), .Draw(up), .Label("Neu"), .Backplate] {
+        let _ = change_mark(mut s, action)
+    }
+    assert s.editing_text && s.pen.text == "Neu"
+    deselect_mark(mut s)
+    assert !s.editing_text && s.pen == original && s.doc.undo.len() == 1
+
+    for action in [Action.Draw(down), .Draw(up), .Label(""), .FinishText] {
+        let _ = change_mark(mut s, action)
+    }
+    assert marks_for(s.doc, s.doc.edits.markup).is_empty()
+    edit(mut s, .Undo, std.perf.now_ns())
+    assert marks_for(s.doc, s.doc.edits.markup)[0] == original
+}

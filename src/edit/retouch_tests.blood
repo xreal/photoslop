@@ -1,0 +1,58 @@
+namespace photoslop
+
+test "healing spans the whole scratch and clone reads the original source" {
+    provide { Codec } {
+        let img = image.Image { w: 11, h: 11, pixels: Vec.filled<u8>(484, 255) }
+        for i in 3..8 { img.pixels[(55 + i) * 4] = 0 }
+        let from = Point { x: 0.3, y: 0.5 }
+        let to = Point { x: 0.7, y: 0.5 }
+        let strokes = [
+            Stroke { parent: 0, brush: .Heal, radius: 0.16, source: from, points: [from, to] },
+            Stroke { parent: 0, brush: .Clone, radius: 0.16, source: from, points: [Point { x: 0.5, y: 0.2 }] },
+        ]
+        let healed = render_photo(img, Edits { paint: 1 }, strokes)?
+        let stamped = render_photo(img, Edits { paint: 2 }, strokes)?
+        assert healed.pixels[60 * 4] == 255
+        assert stamped.pixels[27 * 4] == 0 && stamped.pixels[60 * 4] == 0
+        assert img.pixels[27 * 4] == 255 && img.pixels[60 * 4] == 0
+    }
+}
+
+test "stamp coordinates invert crop, mirror and rotation" {
+    let e = Edits { turns: 1, mirrored: true, crop: .Square, crop_y: 100.0 }
+    let p = source_point(Point { x: 0.25, y: 0.5 }, framing(800, 400, e), e, 800, 400)
+    assert p == Point { x: 0.75, y: 0.25 }
+}
+
+test "aligned stamp keeps the source offset across brush lifts" {
+    provide { Codec } {
+        let src = image.Image { w: 17, h: 17, pixels: Vec.filled<u8>(17 * 17 * 4, 255) }
+        for x in 4..9 { src.pixels[(4 * 17 + x) * 4] = x.to_u8() }
+        let photo = Photo { path: "", bytes: 1, format: .Png, original_w: 17, original_h: 17,
+            proxy: src.clone() }
+        let s = Editor { photo: .Some(move photo), brush: .Clone }
+        paint(mut s, Point { x: 0.25, y: 0.25 }, true)
+        assert s.doc.strokes.is_empty()
+        paint(mut s, Point { x: 0.25, y: 0.75 }, true)
+        paint(mut s, Point { x: 0.375, y: 0.75 }, false)
+        assert stamp_marker(s) == .Some(Point { x: 0.375, y: 0.25 })
+        s.painting = false
+        s.cursor = .Some(Point { x: 0.5, y: 0.75 })
+        assert stamp_marker(s) == .Some(Point { x: 0.5, y: 0.25 })
+        paint(mut s, Point { x: 0.5, y: 0.75 }, true)
+        let result = render_photo(src, s.doc.edits, s.doc.strokes)?
+        for x in [4u64, 5, 6, 8] { assert result.pixels[(12 * 17 + x) * 4] == x.to_u8() }
+    }
+}
+
+test "blackout replaces hidden RGB and alpha, blur preserves uniform surroundings" {
+    let img = image.Image { w: 15, h: 9, pixels: Vec.filled<u8>(540, 255) }
+    let at = Point { x: 0.5, y: 0.5 }
+    let stroke = Stroke { parent: 0, brush: .Blackout, radius: 0.28, source: at, points: [at] }
+    img.pixels[271] = 0
+    apply_stroke(mut img, stroke)
+    assert img.pixels.slice(268,272) == [0u8,0,0,255]
+    stroke.brush = .Blur
+    apply_stroke(mut img, stroke)
+    assert img.pixels[0] == 255 && img.pixels[276] > 0 && img.pixels[276] < 255
+}

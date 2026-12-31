@@ -1,0 +1,19 @@
+namespace photoslop
+
+test "exposure is relative to the source and reset restores every channel" {
+    let source = image.Image { w: 1, h: 1, pixels: [0, 100, 255, 43] }
+    let bright = render(source, Edits { ev: 1.0 })?
+    assert bright.pixels == [0u8, 138, 255, 43]
+    let reset = render(source, Edits {})?
+    assert reset.pixels == [0u8, 100, 255, 43]
+}
+
+test "white balance neutralizes the sample in a single undo step" {
+    let src = image.Image { w: 1, h: 1, pixels: [120,100,80,255] }
+    let .Some(action) = neutral_sample(src, Point { x: 1.0, y: 1.0 }) else { assert false; return }
+    let s = Editor {}
+    edit(mut s, action, 1)
+    assert render(src, s.doc.edits)?.pixels == [96u8,96,96,255]
+    edit(mut s, .Undo, 2)
+    assert s.doc.edits == Edits {}
+}

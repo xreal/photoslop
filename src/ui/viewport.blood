@@ -102,14 +102,6 @@ fn zoom_preset(mut v: ui.View<Action>, key: str, label: str, w: f32, preset: f32
     }
 }
 
-test "fit respects screen density and the limiting axis even for narrow images" {
-    let space = ui.Size { w: 864.0, h: 832.0 }
-    assert fit_zoom(original_frame(1600, 800, 0), space, 1.0) == 0.5
-    assert fit_zoom(original_frame(1600, 800, 0), space, 2.0) == 1.0
-    assert fit_zoom(original_frame(40, 20, 0), space, 1.0) == 1.0
-    assert fit_zoom(original_frame(1, 20000, 0), space, 1.0) == 0.04
-}
-
 fn visible_frame(state: Editor, photo: Photo) -> Frame {
     if state.proof && state.proof_frame is .Some(frame) { return frame }
     framing(photo.original_w, photo.original_h, preview_edits(state))

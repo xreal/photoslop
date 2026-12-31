@@ -1,0 +1,9 @@
+namespace photoslop
+
+test "fit respects screen density and the limiting axis even for narrow images" {
+    let space = ui.Size { w: 864.0, h: 832.0 }
+    assert fit_zoom(original_frame(1600, 800, 0), space, 1.0) == 0.5
+    assert fit_zoom(original_frame(1600, 800, 0), space, 2.0) == 1.0
+    assert fit_zoom(original_frame(40, 20, 0), space, 1.0) == 1.0
+    assert fit_zoom(original_frame(1, 20000, 0), space, 1.0) == 0.04
+}

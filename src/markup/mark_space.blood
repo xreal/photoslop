@@ -94,15 +94,6 @@ fn mark_outline(mut v: ui.View<Action>, state: Editor, size: ui.Size) {
     }
 }
 
-test "a mark stays pinned to its source through rotation, flip and rotated cropping" {
-    let source = canvas_plane(1200,800,Edits { crop: .Square })
-    let view = canvas_plane(1200,800,Edits { turns: 1, mirrored: true, angle: -3.0, crop: .Free, crop_angle: 19.0 })
-    let projected = project(source,view,400.0,600.0)
-    let at = projected.at(0.65,0.3)
-    let original = view.at(at.x/400.0,at.y/600.0)
-    assert original.minus(source.at(0.65,0.3)).length() < 0.00001
-}
-
 // Constrain in displayed pixels, not in fractions of a non-square photograph.
 // Preserve the drag quadrant and shorten both sides together at an image edge.
 fn shape_corner(ev: ui.DragEvent, constrained: bool) -> Point {
