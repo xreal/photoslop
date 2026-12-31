@@ -33,8 +33,8 @@ check: $(CODECS)
 app: build
 	mkdir -p PhotoSlop.app/Contents/MacOS PhotoSlop.app/Contents/Resources
 	cp $(WEBP_PREFIX)/COPYING PhotoSlop.app/Contents/Resources/libwebp-LICENSE.txt
-	cp macos/PhotoSlop.icns PhotoSlop.app/Contents/Resources/
-	cp macos/Info.plist PhotoSlop.app/Contents/
+	cp assets/PhotoSlop.icns PhotoSlop.app/Contents/Resources/
+	cp assets/Info.plist PhotoSlop.app/Contents/
 	cp photoslop PhotoSlop.app/Contents/MacOS/PhotoSlop.new
 	mv -f PhotoSlop.app/Contents/MacOS/PhotoSlop.new PhotoSlop.app/Contents/MacOS/PhotoSlop
 	codesign --force --sign - PhotoSlop.app

@@ -5,10 +5,10 @@ Package {
     entry: "photoslop.main"
     ffi: Ffi {
         symbols: ["photoslop_*"]
-        common: Link { c_sources: ["formats.c"] }
-        macos: Link { c_sources: ["macos/Input.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "ImageIO", "CoreText", "CoreGraphics"], ld_flags: ["-L.build/codecs"], libs: ["webp", "sharpyuv"] }
-        windows: Link { c_sources: ["windows/input.c"], libs: ["shell32", "user32", "comctl32", "webp", "heif", "gdi32"] }
-        linux: Link { c_sources: ["linux/input.c"], libs: ["webp", "heif", "cairo"] }
+        common: Link { c_sources: ["native/formats.c"] }
+        macos: Link { c_sources: ["native/macos.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "ImageIO", "CoreText", "CoreGraphics"], ld_flags: ["-L.build/codecs"], libs: ["webp", "sharpyuv"] }
+        windows: Link { c_sources: ["native/windows.c"], libs: ["shell32", "user32", "comctl32", "webp", "heif", "gdi32"] }
+        linux: Link { c_sources: ["native/linux.c"], libs: ["webp", "heif", "cairo"] }
     }
     deps: [
         Dep { name: "image", source: .Blood }
