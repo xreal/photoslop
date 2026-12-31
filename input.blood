@@ -1,0 +1,68 @@
+namespace photoslop
+
+extern service NativeInput {
+    @c_symbol("photoslop_resize")
+    fn resize_callback() -> std.ffi.CFn<ui.LiveEventCAbi>
+    fn install() = "photoslop_install"
+    fn path_size() -> u64 = "photoslop_path_size"
+    fn take_path(mut path: [u8]) = "photoslop_take_path"
+    fn scale() -> f32 = "photoslop_scale"
+    fn magnification() -> f32 = "photoslop_magnification"
+}
+
+// DragEvent has no modifiers. macOS sends them at mouse-down and on flags
+// changes, but not with dragged points or mouse-up. Keep the release geometry
+// even if Shift is released later in the same poll.
+fn track_keys(mut state: Editor, events: [ui.engine.HostEvent]) -> bool {
+    let hand = state.hand
+    let shift = state.shift
+    let released = false
+    for event in events {
+        let kind = event.kind
+        if kind == ui.engine.EV_BLUR { state.hand = false; state.shift = false }
+        if kind == ui.engine.EV_DOWN { released = false }
+        if kind == ui.engine.EV_UP { released = true }
+        if !released && (kind == ui.engine.EV_DOWN || kind == ui.engine.EV_MODS || (!std.os.macos() && kind == ui.engine.EV_MOVE)) {
+            state.shift = ui.engine.mac_mods(event.mods).shift
+        }
+        if event.a != ui.engine.HOST_KEY_SPACE { continue }
+        if kind == ui.engine.EV_KEY && !state.editing_text { state.hand = true }
+        if kind == ui.engine.EV_KEY_UP { state.hand = false }
+    }
+    if shift != state.shift && state.actions.is_empty() && state.tab == .Markup && state.active.is_some() &&
+        !state.dragging_mark && state.pen.kind is .Box | .Oval && state.last_action is .Draw(ev) && ev.kind is .Move {
+        state.actions.push(.Draw(ev))
+    }
+    hand != state.hand || shift != state.shift
+}
+
+fn dropped_files() -> Vec<str> needs { NativeInput } {
+    let paths: Vec<str> = []
+    loop {
+        let n = NativeInput.path_size()
+        if n == 0 { break }
+        let bytes = Vec.filled<u8>(n, 0)
+        NativeInput.take_path(mut bytes.view_of_mut())
+        if (try std.text.from_utf8(bytes)) is .Ok(path) { paths.push(move path) }
+    }
+    move paths
+}
+
+fn paste_photo(mut state: Editor, mut window: ui.Window) needs { Codec, ui.desktop.Host, ui.WindowHost, std.sys.Fs } {
+    if (try ui.desktop.clipboard_read_files()) is .Ok(paths) && !paths.is_empty() {
+        open_series(mut state, mut window, paths)
+        return
+    }
+    let png = ui.desktop.clipboard_read_png() catch {
+        err => { state.status = "Zwischenablage nicht lesbar: $err"; return }
+    }
+    let .Some(data) = png else { state.status = "Kein Bild in der Zwischenablage."; return }
+    let src = image.decode(data, image.Caps.default()) catch {
+        err => { state.status = "Bild nicht lesbar oder größer als 32 Megapixel: $err"; return }
+    }
+    let name = "Zwischenablage.png"
+    if install_photo(mut state, name, move src, data.len(), .Png) {
+        replace_series(mut state, mut window, [Entry { path: name }], 0)
+        state.pasted = move data
+    }
+}
