@@ -1,6 +1,6 @@
 # PhotoSlop 0.3.0
 
-Kleiner lokaler Fotoeditor in [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23).
+Kleiner lokaler Fotoeditor in [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
 Compiler und Pakete sind über `package.blood` und `package.lock` festgelegt.
 Die App bearbeitet einzelne Fotos oder Serien und speichert nur neue Kopien.
 
@@ -10,15 +10,11 @@ Mit Xcode, Blood im PATH und Homebrew (Apple Silicon). Der Build bindet WebP und
 
 ```sh
 brew install webp
-export BLOOD_TOOLCHAIN=0.0.23
 blood pkg fetch
 make check
 make app
 open PhotoSlop.app
 ```
-
-Neuere Blood-Versionen lehnen den Pin auf 0.0.23 ohne `BLOOD_TOOLCHAIN` ab. Die Variable
-gilt auf allen Plattformen und bestätigt, dass du diesem Checkout vertraust.
 
 Das Makefile wählt das zum aktiven Xcode passende SDK. Bei direkten Blood-Aufrufen
 gegebenenfalls vorher `export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"` setzen.
@@ -189,13 +185,11 @@ in EV (−2 bis +2, Standard 0). Für jeden Lauf einen neuen Zielpfad wählen.
   zeigt die tatsächlichen Kompressionsartefakte. Die Kopie wird im Hintergrund aus dem Original berechnet,
   nicht aus der Vorschau. Öffnen und Schreiben laufen synchron.
 
-## Linux (vor 0.3.0 getestet: Ubuntu 24.04 ARM64)
+## Linux (getestet: Ubuntu 24.04 ARM64)
 
-`make build` verwendet Bloods IR-Bootstrap und LLD: Der direkte Build mit 0.0.23
-weist die Inline-Assembly für die Bibliotheksliste von `pkg/ui` zurück.
-Neu für 0.3.0: libwebp-dev, libheif-dev mit HEVC-Decoder und libcairo2-dev.
-Für den zuvor getesteten Aufbau: Make, Clang 19, LLD 19, Vulkan-Treiber, Fontconfig,
-FreeType, HarfBuzz, Wayland, XCB und xkbcommon inklusive Entwicklungsdateien.
+`make build` benötigt Make, Clang 19 und LLD 19 im PATH, einen Vulkan-Treiber sowie die
+Entwicklungsdateien von libwebp, libheif (mit HEVC-Decoder), Cairo, Fontconfig,
+FreeType, HarfBuzz, Wayland, XCB und xkbcommon.
 Die Header und die dynamische Bibliothek von
 [wgpu-native 29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
 liegen unter `/usr/local/include/webgpu` und `/usr/local/lib` (danach `ldconfig`).
@@ -203,15 +197,16 @@ liegen unter `/usr/local/include/webgpu` und `/usr/local/lib` (danach `ldconfig`
 Mit `./photoslop foto.jpg` starten. Native Dateidialoge, Datei-Drop und Bildzwischenablage sind unter Linux in dieser
 Version nicht angebunden:
 Die GUI speichert neben dem Original als `foto-photoslop.jpg`. Für freie Zielpfade
-den CLI-Export verwenden. Getestet wurden der Export und der Fensterstart unter Xvfb,
-nicht die interaktive Bedienung auf einem Linux-Desktop.
+den CLI-Export verwenden. Mit Blood 0.0.28 getestet sind Build, Tests und Export. Der
+Fensterstart lief zuletzt vor 0.3.0 unter Xvfb, die interaktive Bedienung auf einem
+Linux-Desktop ist ungetestet.
 
 ## Windows x64 (noch nicht ausgeführt)
 
 Die Windows-Anbindung für Datei-Drop und die Bildzwischenablage ist noch
 nicht auf Windows getestet. Der native Build braucht das Windows SDK und eine
 MSVC-Linkumgebung, außerdem die Entwicklungsdateien von libwebp und libheif (inkl. HEVC-Decoder).
-Mit der [Windows-Toolchain](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md)
+Mit der [Windows-Toolchain](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md)
 dann `blood pkg fetch`, `blood test` und `blood build --release -o photoslop.exe`
 ausführen und Fenster, Dateidialoge und Export prüfen.
 

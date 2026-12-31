@@ -7,16 +7,7 @@ endif
 
 .PHONY: build run check app
 build: $(CODECS)
-ifeq ($(OS),Linux)
-	# Blood 0.0.23's direct build rejects pkg/ui's .deplibs assembly.
-	# Its IR bootstrap compiles the same native sources; LLD reads their library list.
-	blood build --release --emit ir -o .build/linux
-	ln -sf "$$(command -v ld.lld || command -v ld.lld-19)" .build/linux/ld
-	PATH="$(CURDIR)/.build/linux:$$PATH" LIBRARY_PATH=/usr/local/lib sh .build/linux/bootstrap.sh
-	cp .build/linux/blood0 photoslop
-else
 	blood build --release -o photoslop
-endif
 
 run: build
 	./photoslop
